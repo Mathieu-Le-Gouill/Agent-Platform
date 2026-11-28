@@ -89,7 +89,8 @@ class TestBuildChunks:
             _, kwargs = call_args
             assert kwargs["sample_rate"] == 16000
             assert kwargs["document_id"] == doc_id
-            assert kwargs["format"] == AudioFormat.WAV
+            # The chunks hold decoded samples, not the source WAV file's bytes.
+            assert kwargs["format"] == AudioFormat.PCM
             assert kwargs["dtype"] == DataType.FLOAT32
 
     def test_raises_when_no_sample_rate(self):
@@ -171,7 +172,7 @@ class TestResample:
         assert kwargs["document_id"] == chunk.document_id
         assert kwargs["start"] == chunk.start
         assert kwargs["end"] == chunk.end
-        assert kwargs["format"] == chunk.format
+        assert kwargs["format"] == AudioFormat.PCM
         assert kwargs["dtype"] == chunk.dtype
 
 

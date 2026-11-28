@@ -53,6 +53,10 @@ A Document whose content is a video, kept as it was encoded, together with the f
 A contiguous slice of content, usually cut from a Document, small enough to embed, search or process on its own.
 _Avoid_: Segment, piece, passage
 
+**Audio Format**:
+On an audio Chunk, how its bytes are encoded: a container such as WAV or MP3, or PCM for headerless samples that the Chunk's dtype, sample rate and channels describe. It never names the file the samples were decoded from.
+_Avoid_: Codec, encoding (Deepgram's name for the raw sample type)
+
 **Media Type**:
 The kind of content a Document or Chunk carries: text, image, audio or video.
 _Avoid_: Modality, content type

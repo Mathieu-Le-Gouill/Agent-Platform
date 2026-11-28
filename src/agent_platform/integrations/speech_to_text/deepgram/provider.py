@@ -40,43 +40,6 @@ DEFAULT_STT_TIMEOUT_SECONDS = 300.0
 # Deepgram's names for headerless PCM samples
 # (https://developers.deepgram.com/docs/encoding): linear32 is 32-bit float.
 _RAW_ENCODINGS = {DataType.FLOAT32: "linear32", DataType.INT16: "linear16"}
-_CONTAINER_MAGIC = (b"RIFF", b"fLaC", b"OggS", b"ID3")
-
-
-def _is_adts_header(header: bytes) -> bool:
-    # ISO/IEC 13818-7 ADTS: 12-bit sync 0xFFF, layer 00, sampling index < 13.
-    return header[1] & 0xF6 == 0xF0 and (header[2] >> 2) & 0x0F < 13
-
-
-def _is_mpeg_audio_header(header: bytes) -> bool:
-    # ISO/IEC 11172-3 / 13818-3 frame header: 11-bit sync, then version,
-    # layer, bitrate and sampling-rate fields, none of them reserved. Free
-    # format (bitrate index 0) is refused too: int16 -1 followed by 0, common
-    # in dithered silence, would otherwise pass.
-    version = (header[1] >> 3) & 0x03
-    layer = (header[1] >> 1) & 0x03
-    bitrate = header[2] >> 4
-    sample_rate = (header[2] >> 2) & 0x03
-    return (
-        header[1] & 0xE0 == 0xE0
-        and version != 0b01
-        and layer != 0b00
-        and bitrate not in (0b0000, 0b1111)
-        and sample_rate != 0b11
-    )
-
-
-def _is_containerized(chunk: AudioChunk) -> bool:
-    # `chunk.format` alone cannot tell: `AudioDSP.build_chunks` tags raw samples
-    # with the source file's format, so the bytes are checked first.
-    data = chunk.data
-    if data.startswith(_CONTAINER_MAGIC) or data[4:8] == b"ftyp":
-        return True
-    if chunk.format not in (AudioFormat.MP3, AudioFormat.AAC):
-        return False
-    if len(data) < 4 or data[0] != 0xFF:
-        return False
-    return _is_adts_header(data) or _is_mpeg_audio_header(data)
 
 
 def _stream_audio_params(chunk: AudioChunk) -> dict[str, Any]:
@@ -85,7 +48,12 @@ def _stream_audio_params(chunk: AudioChunk) -> dict[str, Any]:
     Deepgram reads the header of containerized audio and must not be given an
     encoding for it; headerless samples need `encoding` and `sample_rate`.
     """
-    if _is_containerized(chunk):
+    if chunk.format is AudioFormat.UNKNOWN:
+        raise ValidationError(
+            "Deepgram streaming needs the audio format of the first frame; "
+            "set AudioChunk.format, AudioFormat.PCM for headerless samples"
+        )
+    if chunk.format is not AudioFormat.PCM:
         return {}
     encoding = _RAW_ENCODINGS.get(chunk.dtype)
     if encoding is None:

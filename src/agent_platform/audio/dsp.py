@@ -9,7 +9,7 @@ import torchaudio
 from agent_platform.audio.io import AudioIO
 from agent_platform.core.schemas.chunk import AudioChunk
 from agent_platform.core.schemas.document import AudioDocument
-from agent_platform.core.schemas.enums import DataType
+from agent_platform.core.schemas.enums import AudioFormat, DataType
 
 
 class AudioDSP:
@@ -61,7 +61,7 @@ class AudioDSP:
                     document_id=audio.id,
                     start=start_sample,
                     end=end_sample,
-                    format=audio.format,
+                    format=AudioFormat.PCM,
                     dtype=DataType.FLOAT32,
                 )
             )
@@ -90,7 +90,7 @@ class AudioDSP:
             channels=waveform.shape[0],
             start=chunk.start,
             end=chunk.end,
-            format=chunk.format,
+            format=AudioFormat.PCM,
             dtype=chunk.dtype,
         )
 

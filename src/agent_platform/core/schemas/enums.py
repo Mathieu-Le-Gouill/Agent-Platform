@@ -48,6 +48,8 @@ class AudioFormat(StrEnum):
     AAC = "aac"
     M4A = "m4a"
     OGG = "ogg"
+    # Headerless samples, described by the chunk's dtype, sample_rate and channels.
+    PCM = "pcm"
     UNKNOWN = "unknown"
 
 

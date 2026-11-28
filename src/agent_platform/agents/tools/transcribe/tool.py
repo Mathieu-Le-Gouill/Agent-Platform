@@ -50,7 +50,7 @@ class TranscribeTool(Tool):
             sample_rate=validated.sample_rate,
             channels=validated.channels,
             dtype=DataType.FLOAT32,
-            format=AudioFormat.UNKNOWN,
+            format=AudioFormat.PCM,
         )
 
     async def run(self, **kwargs: Any) -> Transcript:

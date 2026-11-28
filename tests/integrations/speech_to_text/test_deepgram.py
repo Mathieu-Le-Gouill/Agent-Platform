@@ -450,8 +450,18 @@ class TestDeepgramStream:
         self, mocker, dtype, encoding
     ):
         frames = [
-            AudioChunk(data=b"\x00\x01" * 8, dtype=dtype, sample_rate=8000),
-            AudioChunk(data=b"\x02\x03" * 8, dtype=dtype, sample_rate=8000),
+            AudioChunk(
+                data=b"\x00\x01" * 8,
+                dtype=dtype,
+                sample_rate=8000,
+                format=AudioFormat.PCM,
+            ),
+            AudioChunk(
+                data=b"\x02\x03" * 8,
+                dtype=dtype,
+                sample_rate=8000,
+                format=AudioFormat.PCM,
+            ),
         ]
 
         kwargs = await self._connect_kwargs(mocker, frames)
@@ -461,55 +471,40 @@ class TestDeepgramStream:
         assert kwargs["channels"] == 1
 
     @pytest.mark.parametrize(
-        ("data", "audio_format"),
-        [
-            (b"RIFF\x24\x00\x00\x00WAVEfmt ", AudioFormat.WAV),
-            (b"\x00\x00\x00\x20ftypM4A \x00\x00", AudioFormat.M4A),
-            (b"ID3\x04\x00\x00\x00\x00\x00\x00", AudioFormat.MP3),
-            # MPEG-1 Layer III, 128 kbit/s, 44.1 kHz.
-            (b"\xff\xfb\x90\x64\x00\x00", AudioFormat.MP3),
-            # ADTS AAC-LC, 44.1 kHz.
-            (b"\xff\xf1\x50\x80\x00\x00", AudioFormat.AAC),
-        ],
-        ids=["wav", "ftyp", "id3", "mpeg-frame", "adts-frame"],
+        "audio_format",
+        [f for f in AudioFormat if f not in (AudioFormat.PCM, AudioFormat.UNKNOWN)],
     )
-    async def test_containerized_audio_declares_no_encoding(
-        self, mocker, data, audio_format
-    ):
-        frames = [AudioChunk(data=data, format=audio_format)]
+    async def test_containerized_audio_declares_no_encoding(self, mocker, audio_format):
+        frames = [AudioChunk(data=b"\x00\x01" * 8, format=audio_format)]
 
         kwargs = await self._connect_kwargs(mocker, frames)
 
         assert "encoding" not in kwargs
         assert "sample_rate" not in kwargs
 
-    @pytest.mark.parametrize(
-        "data",
-        [
-            b"\xff\xff" * 8,  # int16 -1 repeated: bitrate index 0b1111
-            b"\xff\xff\x00\x00" * 4,  # -1 then 0: free-format bitrate
-            b"\xff\xfb\x9c\x64" * 4,  # sample-rate index 0b11
-            b"\xff\xeb\x90\x64" * 4,  # reserved MPEG version 0b01
-        ],
-        ids=["bitrate-1111", "bitrate-0000", "srate-11", "version-01"],
-    )
-    async def test_raw_pcm_with_frame_sync_bytes_keeps_its_encoding(self, mocker, data):
-        frames = [AudioChunk(data=data, dtype=DataType.INT16, format=AudioFormat.MP3)]
-
-        kwargs = await self._connect_kwargs(mocker, frames)
-
-        assert kwargs["encoding"] == "linear16"
-
-    async def test_frame_sync_ignored_for_other_formats(self, mocker):
+    async def test_pcm_is_trusted_even_when_bytes_look_like_a_header(self, mocker):
         frames = [
             AudioChunk(
-                data=b"\xff\xfb\x90\x64", dtype=DataType.INT16, format=AudioFormat.WAV
+                data=b"RIFF\x24\x00\x00\x00WAVEfmt ",
+                dtype=DataType.INT16,
+                format=AudioFormat.PCM,
             )
         ]
 
         kwargs = await self._connect_kwargs(mocker, frames)
 
         assert kwargs["encoding"] == "linear16"
+
+    async def test_unknown_format_is_rejected_before_connecting(self, mocker):
+        stt = DeepgramSTT(DeepgramCredentials(api_key="key"))
+        mock_client = MagicMock()
+        mocker.patch.object(stt, "_build_client", return_value=mock_client)
+        frames = [AudioChunk(data=b"RIFF\x24\x00\x00\x00WAVEfmt ")]
+
+        with pytest.raises(ValidationError, match="AudioFormat.PCM"):
+            _ = [t async for t in stt.stream(self._frames(frames), DeepgramConfig())]
+
+        mock_client.listen.v1.connect.assert_not_called()
 
     async def test_empty_stream_opens_no_socket(self, mocker):
         stt = DeepgramSTT(DeepgramCredentials(api_key="key"))
@@ -523,8 +518,13 @@ class TestDeepgramStream:
     @pytest.mark.parametrize(
         "chunk",
         [
-            AudioChunk(data=b"\x00\x01", dtype=DataType.INT8),
-            AudioChunk(data=b"\x00\x01" * 4, dtype=DataType.INT16, channels=2),
+            AudioChunk(data=b"\x00\x01", dtype=DataType.INT8, format=AudioFormat.PCM),
+            AudioChunk(
+                data=b"\x00\x01" * 4,
+                dtype=DataType.INT16,
+                channels=2,
+                format=AudioFormat.PCM,
+            ),
         ],
         ids=["int8", "stereo"],
     )
