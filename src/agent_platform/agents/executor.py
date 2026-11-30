@@ -20,6 +20,13 @@ from agent_platform.core.schemas.message import (
     ToolMessage,
     UserMessage,
 )
+from agent_platform.core.usage import (
+    UsageLimitExceeded,
+    UsageLimits,
+    UsageTally,
+    check_tool_calls,
+    track_usage,
+)
 
 _ThinkActResult = tuple[AssistantMessage, list[ToolMessage]]
 
@@ -158,6 +165,31 @@ class _LoopTrace:
 
 
 @contextmanager
+def _tracking(tally: UsageTally | None) -> Iterator[None]:
+    if tally is None:
+        yield
+        return
+    with track_usage(tally):
+        yield
+
+
+@contextmanager
+def _keeping_limited_response(messages: list[Message]) -> Iterator[None]:
+    """Keep in `messages` the billed response that crossed a usage limit.
+
+    A final answer survives in the turn; one that asked for tool calls is
+    dropped by `ConversationAgent`, since a provider rejects a call without a
+    result.
+    """
+    try:
+        yield
+    except UsageLimitExceeded as exc:
+        if exc.last_message is not None:
+            messages.append(exc.last_message)
+        raise
+
+
+@contextmanager
 def _traced_loop(
     agent_name: str, conversation_id: str | None, max_iterations: int
 ) -> Iterator[_LoopTrace]:
@@ -188,11 +220,21 @@ class AgentExecutor:
         self,
         agent: Agent,
         max_iterations: int = 10,
+        *,
+        usage_limits: UsageLimits | None = None,
     ) -> None:
+        """`usage_limits` caps each run (one `run*` call), every model call
+        and tool call made inside it included; see `core/usage.py`."""
         if max_iterations < 1:
             raise ValueError("max_iterations must be >= 1")
         self._agent = agent
         self._max_iterations = max_iterations
+        self._usage_limits = usage_limits
+
+    def _run_tally(self) -> UsageTally | None:
+        if self._usage_limits is None:
+            return None
+        return UsageTally("run", self._usage_limits)
 
     @property
     def agent(self) -> Agent:
@@ -201,6 +243,10 @@ class AgentExecutor:
     @property
     def max_iterations(self) -> int:
         return self._max_iterations
+
+    @property
+    def usage_limits(self) -> UsageLimits | None:
+        return self._usage_limits
 
     async def run(self, user_input: str, *, conversation_id: str | None = None) -> str:
         messages: list[Message] = [UserMessage(content=user_input)]
@@ -227,7 +273,8 @@ class AgentExecutor:
     async def _think_and_act(
         self, messages: list[Message], previous: _PreviousAttempt
     ) -> _ThinkActResult:
-        assistant_msg = await self._agent.think(messages)
+        with _keeping_limited_response(messages):
+            assistant_msg = await self._agent.think(messages)
         messages.append(assistant_msg)
         if not assistant_msg.tool_calls:
             return assistant_msg, []
@@ -309,9 +356,13 @@ class AgentExecutor:
     async def _execute(
         self, messages: list[Message], *, conversation_id: str | None = None
     ) -> tuple[str, list[Message]]:
-        with _traced_loop(
-            self._agent.name, conversation_id, self._max_iterations
-        ) as trace:
+        tally = self._run_tally()
+        with (
+            _traced_loop(
+                self._agent.name, conversation_id, self._max_iterations
+            ) as trace,
+            _tracking(tally),
+        ):
             for _ in range(self._max_iterations):
                 trace.start_iteration()
                 previous = _PreviousAttempt()
@@ -330,7 +381,8 @@ class AgentExecutor:
         sink: list[ToolStreamChunk | str],
         previous: _PreviousAttempt,
     ) -> _ThinkActResult:
-        assistant_msg, deltas = await self._agent.think_from_stream(messages)
+        with _keeping_limited_response(messages):
+            assistant_msg, deltas = await self._agent.think_from_stream(messages)
         sink.extend(deltas)
         messages.append(assistant_msg)
 
@@ -338,6 +390,9 @@ class AgentExecutor:
             return assistant_msg, []
 
         reused, pending = previous.split(assistant_msg.tool_calls)
+        # The calls below run one `act_stream` each, so the limit is checked
+        # for all of them first: either every call runs or none does.
+        check_tool_calls(len(pending))
         # Computed over all the calls that will run, so a failed call's key
         # is never also the own id of another one of them.
         keys = previous.keys_for(pending)
@@ -372,6 +427,7 @@ class AgentExecutor:
         self, user_input: str, *, conversation_id: str | None = None
     ) -> AsyncIterator[ToolStreamChunk | str]:
         messages: list[Message] = [UserMessage(content=user_input)]
+        tally = self._run_tally()
 
         with _traced_loop(
             self._agent.name, conversation_id, self._max_iterations
@@ -388,7 +444,10 @@ class AgentExecutor:
                     sink = []
                     return await self._stream_think_and_act(messages, sink, previous)
 
-                assistant_msg, _ = await self._run_turn(attempt, messages, trace)
+                # Bound around the turn only, never across a `yield` to the
+                # caller, so the binding cannot leak into the caller's context.
+                with _tracking(tally):
+                    assistant_msg, _ = await self._run_turn(attempt, messages, trace)
                 for event in sink:
                     yield event
 

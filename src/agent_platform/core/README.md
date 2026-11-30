@@ -17,6 +17,7 @@ core/
 ├── persistence.py    # Checkpointer[StateT] protocol (save/load/delete) + InMemoryCheckpointer
 ├── codec.py          # RecordCodec: versioned JSON envelope for stored records, base64 bytes, upgrade chain
 ├── token_usage.py    # TokenUsageAggregator: accumulates TokenUsage per string key
+├── usage.py          # Usage, UsageLimits, UsageTally, UsageLimitExceeded, usage_budget(): usage scopes and opt-in limits
 ├── credentials.py    # Credentials (secrets only, e.g. api_key), ClientOptions (base_url/timeout/max_retries)
 ├── observability/    # What the platform observed, in its own vocabulary (the contract lives in interfaces/tracing/)
 │   ├── facts.py      #   Observation base + @Fact-annotated fields, flatten() -> span attributes
@@ -223,6 +224,21 @@ It uses the standard library's `json` and `base64` beside pydantic, and does no 
 ### `token_usage.py`: Token Accounting
 
 `TokenUsageAggregator` accumulates `TokenUsage` (see `schemas/token.py`) under an arbitrary string key via `record(key, usage)`, using `TokenUsage.__add__`. `total_for(key)` returns that key's running total (`TokenUsage.zero()` if unseen), `restore(key, usage)` replaces it (how `ConversationAgent.resume` brings back a saved conversation's usage), `grand_total()` sums across every key, `keys()` lists recorded keys. No opinion on what the key means, a conversation id, a session id, a workflow-run id all work the same way. Wired into `agents/agent.py::Agent` (optional `token_usage_aggregator`/`usage_key` constructor params, recorded after every `_generate()`/`think_stream()` call) and exposed via `Agent.token_usage`; `ConversationAgent` passes its own `conversation_id` as the key, so `agent.token_usage` is the running total for that conversation. `config/container.py::build_agent` wires one in by default; `api/app.py`'s `/chat` route returns it as `ChatResponse.usage`.
+
+### `usage.py`: Usage Scopes and Limits
+
+A `UsageTally` is a running `Usage` (billed `TokenUsage`, model responses `requests`, `tool_calls`) with optional `UsageLimits`, named after Pydantic AI's: `request_limit`, `tool_calls_limit`, `input_tokens_limit`, `output_tokens_limit`, `total_tokens_limit` and `per_request_input_tokens_limit`. Every limit is `None` (off) by default. A tally counts while it is bound to the current context (`track_usage`). One is bound per scope:
+
+- **run**: `AgentExecutor(usage_limits=...)`, one per `run*` call;
+- **budget**: `with usage_budget(limits) as tally:` in host code. Budgets nest, and with no limits a budget only measures (`tally.usage`).
+
+Because the binding is a context variable, every model call made inside counts, at any depth: an agent, a component inside a tool, a summarizer, an eval judge. Bind only around code that does not `yield` (see `track_usage`).
+
+LLM providers report through two functions. `check_before_request()` runs before each call and refuses the call that would pass `request_limit` or a token count already at its limit. `record_llm_usage(usage, response=...)` runs after each response: it adds the response to every bound tally, then raises when a token limit is passed. `NativeLLMProvider` calls both. Its retries inside one call count as one request, and a stream raises only after its last chunk has reached the caller. A host-written `BaseLLMProvider` must call them too, or its calls go uncounted. `charge_tool_calls(n)` (in `Agent.act`/`act_stream`) refuses a batch of calls that would pass `tool_calls_limit`, running none of them.
+
+`UsageLimitExceeded` (`code="usage_limit_exceeded"`, not retryable) carries `scope`, `limit_name`, `limit` and `usage`, plus `last_response`/`last_message` when a billed response crossed the limit. It is the one error every layer re-raises unchanged: the agent loop, the tool registry, `safe_call`/`safe_stream` and `FallbackLLMProvider` never wrap it or fall through it. So a host catches one type wherever the limit was hit.
+
+The limits are a soft cap. The response that crosses a token limit is already billed, so set `max_tokens` to bound one call. Concurrent calls under one tally all pass the check before any is recorded. A failed call that reported no usage is not counted, and with token limits set, a response reporting no usage logs one warning per tally.
 
 ## How to Extend
 

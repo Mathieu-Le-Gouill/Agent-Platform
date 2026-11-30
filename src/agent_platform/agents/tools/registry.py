@@ -29,6 +29,7 @@ from agent_platform.core.schemas.message import (
     ToolMessage,
     ToolResult,
 )
+from agent_platform.core.usage import UsageLimitExceeded
 
 logger = logging.getLogger(__name__)
 
@@ -216,7 +217,8 @@ class ToolRegistry:
                     raw = await self.resolve_call(call)
                     content = _serialize_result(raw, self._max_result_chars)
                     is_error = False
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, UsageLimitExceeded):
+                    # A passed limit stops the run, not just this tool call.
                     raise
                 except ToolCallValidationError as exc:
                     logger.info("Tool call '%s' failed argument validation", call.name)
@@ -267,7 +269,8 @@ class ToolRegistry:
                         streamed.append(delta)
                         yield ToolStreamChunk(tool_call_id=call.id, delta=delta)
                     yield ToolStreamChunk(tool_call_id=call.id, delta="", is_final=True)
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, UsageLimitExceeded):
+                    # A passed limit stops the run, not just this tool call.
                     raise
                 except ToolCallValidationError as exc:
                     logger.info("Tool call '%s' failed argument validation", call.name)

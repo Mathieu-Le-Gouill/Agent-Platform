@@ -45,6 +45,7 @@ from agent_platform.core.schemas.message import (
 )
 from agent_platform.core.schemas.token import TokenUsage
 from agent_platform.core.token_usage import TokenUsageAggregator
+from agent_platform.core.usage import UsageLimitExceeded, charge_tool_calls
 
 logger = logging.getLogger(__name__)
 
@@ -156,13 +157,18 @@ class Agent:
             )
         except asyncio.CancelledError:
             raise
+        except UsageLimitExceeded as exc:
+            if exc.last_response is not None:
+                self._record_usage(exc.last_response.usage)
+            raise
         except Exception as exc:
             raise self._think_error(exc) from exc
 
+        # Recorded first: an empty response was billed all the same.
+        self._record_usage(response.usage)
+
         if response.message is None:
             raise AgentThinkError("LLM returned empty response")
-
-        self._record_usage(response.usage)
 
         return response.message
 
@@ -210,15 +216,24 @@ class Agent:
         """Consume `think_stream()` into one message and its text deltas."""
         deltas: list[str] = []
         tool_call_deltas: list[ToolCallDelta] = []
-        async for chunk in self.think_stream(messages):
-            if chunk.delta:
-                deltas.append(chunk.delta)
-            tool_call_deltas.extend(chunk.tool_call_deltas)
-        message = AssistantMessage(
-            content="".join(deltas),
-            tool_calls=assemble_tool_calls(tool_call_deltas),
-        )
-        return message, deltas
+
+        def assembled() -> AssistantMessage:
+            return AssistantMessage(
+                content="".join(deltas),
+                tool_calls=assemble_tool_calls(tool_call_deltas),
+            )
+
+        try:
+            async for chunk in self.think_stream(messages):
+                if chunk.delta:
+                    deltas.append(chunk.delta)
+                tool_call_deltas.extend(chunk.tool_call_deltas)
+        except UsageLimitExceeded as exc:
+            # Raised after the whole billed response was streamed: keep it.
+            if exc.last_message is None and (deltas or tool_call_deltas):
+                exc.last_message = assembled()
+            raise
+        return assembled(), deltas
 
     async def _generate_with_guardrails(
         self, messages: list[Message], generate: _Generate
@@ -310,12 +325,18 @@ class Agent:
                 if chunk.usage is not None:
                     self._record_usage(chunk.usage)
                 yield chunk
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, UsageLimitExceeded):
             raise
         except Exception as exc:
             raise self._think_error(exc) from exc
 
     async def act(self, assistant_message: AssistantMessage) -> list[ToolMessage]:
+        """Run the message's tool calls concurrently.
+
+        Raises `UsageLimitExceeded`, running none of them, when they would pass
+        a `tool_calls_limit`.
+        """
+        charge_tool_calls(len(assistant_message.tool_calls))
         return list(
             await asyncio.gather(
                 *(
@@ -328,6 +349,7 @@ class Agent:
     async def act_stream(
         self, assistant_message: AssistantMessage
     ) -> AsyncIterator[ToolStreamChunk | ToolMessage]:
+        charge_tool_calls(len(assistant_message.tool_calls))
         for tc in assistant_message.tool_calls:
             content = ""
             is_error = False

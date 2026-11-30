@@ -1,4 +1,5 @@
 import pytest
+from pydantic import BaseModel
 
 from agent_platform.agents.agent import Agent
 from agent_platform.agents.errors import (
@@ -7,16 +8,24 @@ from agent_platform.agents.errors import (
     AgentThinkError,
 )
 from agent_platform.agents.executor import AgentExecutor
+from agent_platform.agents.tools.base import Tool
 from agent_platform.agents.tools.registry import ToolRegistry
 from agent_platform.core.interfaces.llm.structured import StructuredOutputError
-from agent_platform.core.schemas.message import UserMessage
+from agent_platform.core.schemas.message import Prompt, UserMessage
 from agent_platform.core.schemas.token import TokenUsage
+from agent_platform.core.usage import (
+    Usage,
+    UsageLimitExceeded,
+    UsageLimits,
+    usage_budget,
+)
 from tests.helpers import (
     make_fake_llm_response,
     make_fake_stream,
     make_text_stream_chunks,
 )
 from tests.helpers.agents import StrictWeatherTool, WeatherTool, invoke_agent_span
+from tests.helpers.usage import ScriptedLLM, usage_response
 
 
 class _StructuredFailureGuardrail:
@@ -368,3 +377,134 @@ class TestExecutorLoopObservability:
         span = invoke_agent_span(recorded_spans)
         assert span.attributes["agent.exit_reason"] == "stop"
         assert span.attributes["agent.iterations"] == 1
+
+
+class _CountingTool(Tool):
+    """Counts its runs; optionally calls `inner_llm` like a component would."""
+
+    name = "count"
+    description = "Counts its runs"
+    input_schema = BaseModel
+
+    def __init__(self, inner_llm: ScriptedLLM | None = None) -> None:
+        self.runs = 0
+        self._inner_llm = inner_llm
+
+    async def run(self, **kwargs):
+        self.runs += 1
+        if self._inner_llm is not None:
+            await self._inner_llm.agenerate(Prompt.build(user="summarize"))
+        return "ok"
+
+
+def _counting_agent(llm: ScriptedLLM, tool: _CountingTool) -> Agent:
+    registry = ToolRegistry()
+    registry.register(tool)
+    return Agent(name="limited", llm=llm, tool_registry=registry)
+
+
+def _tool_turn(*call_ids: str):
+    return usage_response(tool_calls=[(call_id, "count", {}) for call_id in call_ids])
+
+
+class TestExecutorUsageLimits:
+    async def test_the_request_past_the_limit_is_never_sent(self):
+        llm = ScriptedLLM([_tool_turn("a"), _tool_turn("b"), usage_response("done")])
+        tool = _CountingTool()
+        ex = AgentExecutor(
+            _counting_agent(llm, tool), usage_limits=UsageLimits(request_limit=2)
+        )
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            await ex.run("go")
+
+        assert (caught.value.scope, caught.value.limit_name) == ("run", "request_limit")
+        assert llm.vendor_calls == 2
+        assert tool.runs == 2
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_parallel_calls_past_the_tool_call_limit_run_none(self, streaming):
+        llm = ScriptedLLM([_tool_turn("a", "b", "c")])
+        tool = _CountingTool()
+        ex = AgentExecutor(
+            _counting_agent(llm, tool), usage_limits=UsageLimits(tool_calls_limit=2)
+        )
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            if streaming:
+                async for _ in ex.run_streaming("go"):
+                    pass
+            else:
+                await ex.run("go")
+
+        assert caught.value.limit_name == "tool_calls_limit"
+        assert tool.runs == 0
+
+    async def test_the_answer_that_crosses_a_token_limit_is_kept(self):
+        llm = ScriptedLLM(
+            [usage_response("paid answer", input_tokens=10, output_tokens=5)]
+        )
+        ex = AgentExecutor(
+            Agent(name="limited", llm=llm),
+            usage_limits=UsageLimits(total_tokens_limit=10),
+        )
+        messages = [UserMessage(content="go")]
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            await ex.run_in_place(messages)
+
+        assert caught.value.last_message.text == "paid answer"
+        assert messages[-1] is caught.value.last_message
+
+    async def test_a_streamed_answer_that_crosses_a_limit_is_kept(self):
+        llm = ScriptedLLM(
+            [usage_response("paid answer", input_tokens=10, output_tokens=5)]
+        )
+        ex = AgentExecutor(
+            Agent(name="limited", llm=llm),
+            usage_limits=UsageLimits(total_tokens_limit=10),
+        )
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            async for _ in ex.run_streaming("go"):
+                pass
+
+        assert caught.value.last_message.text == "paid answer"
+
+    async def test_a_model_call_inside_a_tool_counts_and_stops_the_run(self):
+        inner = ScriptedLLM([usage_response("summary", input_tokens=100)])
+        llm = ScriptedLLM([_tool_turn("a"), usage_response("done")])
+        tool = _CountingTool(inner_llm=inner)
+        ex = AgentExecutor(
+            _counting_agent(llm, tool), usage_limits=UsageLimits(input_tokens_limit=50)
+        )
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            await ex.run("go")
+
+        assert caught.value.limit_name == "input_tokens_limit"
+        assert caught.value.usage.tokens.input_tokens == 110
+        assert llm.vendor_calls == 1
+
+    async def test_each_run_starts_its_own_tally(self):
+        llm = ScriptedLLM([usage_response("one"), usage_response("two")])
+        ex = AgentExecutor(
+            Agent(name="limited", llm=llm), usage_limits=UsageLimits(request_limit=1)
+        )
+
+        assert await ex.run("first") == "one"
+        assert await ex.run("second") == "two"
+        assert ex.usage_limits == UsageLimits(request_limit=1)
+
+    async def test_a_run_counts_toward_an_enclosing_budget(self):
+        llm = ScriptedLLM([_tool_turn("a"), usage_response("done")])
+        ex = AgentExecutor(_counting_agent(llm, _CountingTool()))
+
+        with usage_budget() as budget:
+            await ex.run("go")
+
+        assert budget.usage == Usage(
+            tokens=TokenUsage(input_tokens=20, output_tokens=10),
+            requests=2,
+            tool_calls=1,
+        )

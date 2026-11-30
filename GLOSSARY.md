@@ -121,6 +121,22 @@ _Avoid_: Session, snapshot, Checkpoint (reserved for Workflow Runs)
 The number a saved record carries to say which shape its content has, so a newer release can still read older records and an older one refuses newer records instead of misreading them.
 _Avoid_: Schema version, revision
 
+**Usage**:
+What model and tool calls consumed: billed tokens (cached input and reasoning included), model responses (requests) and Tool Calls.
+_Avoid_: Cost (reserved for money), consumption, quota
+
+**Usage Limit**:
+An opt-in cap on one kind of Usage within a Usage Scope; passing it stops the work with `UsageLimitExceeded`. A soft cap: the response that crosses a token limit is already billed.
+_Avoid_: Quota, rate limit (a calls-per-second throttle), budget (for a single cap)
+
+**Usage Scope**:
+The extent Usage is counted over: one execution of the Think-Act Loop (the `"run"` scope, one `AgentExecutor.run*` call, not a Workflow Run), a Conversation, or a Budget. Every call made inside a scope counts toward it, at any depth.
+_Avoid_: Context, session
+
+**Budget**:
+A Usage Scope a host opens around any code (`usage_budget()`), such as a whole Workflow Run or an eval run. Budgets nest.
+_Avoid_: Quota, allowance
+
 ## Workflows
 
 **Workflow**:

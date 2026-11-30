@@ -226,53 +226,61 @@ class AnthropicLLM(
                     **params,
                 ),
             )
-            async for raw_event in events:
-                # Each variant of the discriminated union exposes different
-                # attributes; narrowing per-`type` would need an isinstance
-                # chain over all 6, so defer to the runtime `.type` checks below.
-                event: Any = raw_event
-                if (
-                    event.type == "content_block_delta"
-                    and event.delta.type == "text_delta"
-                ):
-                    if event.delta.text:
-                        yield StreamChunk(delta=event.delta.text)
-                elif (
-                    event.type == "content_block_start"
-                    and event.content_block.type == "tool_use"
-                ):
-                    yield StreamChunk(
-                        delta="",
-                        tool_call_deltas=[
-                            ToolCallDelta(
-                                index=event.index,
-                                id=event.content_block.id,
-                                name=event.content_block.name,
-                            )
-                        ],
-                    )
-                elif (
-                    event.type == "content_block_delta"
-                    and event.delta.type == "input_json_delta"
-                ):
-                    yield StreamChunk(
-                        delta="",
-                        tool_call_deltas=[
-                            ToolCallDelta(
-                                index=event.index,
-                                arguments_delta=event.delta.partial_json,
-                            )
-                        ],
-                    )
-                elif event.type == "message_start":
-                    usage = usage_from_native(event.message.usage)
-                elif event.type == "message_delta":
-                    if event.delta.stop_reason is not None:
-                        stop_reason = event.delta.stop_reason
-                    if event.usage is not None:
-                        usage = usage_from_native(event.usage, usage)
+            # `message_start` reports the input tokens before any text, so a
+            # stream that stops early still records them.
+            finished = False
+            try:
+                async for raw_event in events:
+                    # Each variant of the discriminated union exposes different
+                    # attributes; narrowing per-`type` would need an isinstance
+                    # chain over all 6, so defer to the runtime `.type` checks.
+                    event: Any = raw_event
+                    if (
+                        event.type == "content_block_delta"
+                        and event.delta.type == "text_delta"
+                    ):
+                        if event.delta.text:
+                            yield StreamChunk(delta=event.delta.text)
+                    elif (
+                        event.type == "content_block_start"
+                        and event.content_block.type == "tool_use"
+                    ):
+                        yield StreamChunk(
+                            delta="",
+                            tool_call_deltas=[
+                                ToolCallDelta(
+                                    index=event.index,
+                                    id=event.content_block.id,
+                                    name=event.content_block.name,
+                                )
+                            ],
+                        )
+                    elif (
+                        event.type == "content_block_delta"
+                        and event.delta.type == "input_json_delta"
+                    ):
+                        yield StreamChunk(
+                            delta="",
+                            tool_call_deltas=[
+                                ToolCallDelta(
+                                    index=event.index,
+                                    arguments_delta=event.delta.partial_json,
+                                )
+                            ],
+                        )
+                    elif event.type == "message_start":
+                        usage = usage_from_native(event.message.usage)
+                    elif event.type == "message_delta":
+                        if event.delta.stop_reason is not None:
+                            stop_reason = event.delta.stop_reason
+                        if event.usage is not None:
+                            usage = usage_from_native(event.usage, usage)
 
-            yield self._end_stream(call, usage, to_finish_reason(stop_reason))
+                finished = True
+                yield self._end_stream(call, usage, to_finish_reason(stop_reason))
+            finally:
+                if not finished:
+                    self._record_unfinished_stream(usage)
 
     # Not retried: a failure after the request left may mean the batch was
     # created and will be billed, and a second submission would run it twice.

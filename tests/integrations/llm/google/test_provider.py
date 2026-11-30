@@ -28,6 +28,7 @@ from agent_platform.core.schemas.message import (
     UserMessage,
 )
 from agent_platform.core.schemas.token import TokenUsage
+from agent_platform.core.usage import Usage, usage_budget
 from agent_platform.integrations.credentials import GoogleCredentials
 from agent_platform.integrations.llm.google.config import GoogleGenerationConfig
 from agent_platform.integrations.llm.google.mappers import (
@@ -513,6 +514,59 @@ class TestGoogleLLMStream:
             TokenUsage(input_tokens=5, output_tokens=18, reasoning_tokens=8)
         ]
         assert results[-1].finish_reason == FinishReason.LENGTH
+
+    async def test_a_stream_closed_early_records_the_usage_billed_so_far(self, mocker):
+        mock_client_cls = mocker.patch(
+            "agent_platform.integrations.llm.google.provider.genai.Client"
+        )
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+
+        async def _gen():
+            yield _response(
+                [_part(text="Hello")],
+                prompt_tokens=50,
+                candidates_tokens=1,
+                finish_reason=None,
+            )
+            yield _response(
+                [_part(text=" World")], prompt_tokens=50, candidates_tokens=9
+            )
+
+        mock_client.aio.models.generate_content_stream = AsyncMock(return_value=_gen())
+        provider = GoogleLLM(_creds(), model="gemini-2.5-flash")
+
+        with usage_budget() as budget:
+            chunks = provider.stream(Prompt(messages=[UserMessage(content="Hi")]))
+            assert (await anext(chunks)).delta == "Hello"
+            await chunks.aclose()
+
+        assert budget.usage == Usage(
+            tokens=TokenUsage(input_tokens=50, output_tokens=1), requests=1
+        )
+
+    async def test_a_finished_stream_records_its_usage_once(self, mocker):
+        mock_client_cls = mocker.patch(
+            "agent_platform.integrations.llm.google.provider.genai.Client"
+        )
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+
+        async def _gen():
+            yield _response([_part(text="Hi")], prompt_tokens=5, candidates_tokens=2)
+
+        mock_client.aio.models.generate_content_stream = AsyncMock(return_value=_gen())
+        provider = GoogleLLM(_creds(), model="gemini-2.5-flash")
+
+        with usage_budget() as budget:
+            async for _ in provider.stream(
+                Prompt(messages=[UserMessage(content="Hi")])
+            ):
+                pass
+
+        assert budget.usage == Usage(
+            tokens=TokenUsage(input_tokens=5, output_tokens=2), requests=1
+        )
 
     async def test_stream_keeps_thought_parts_out_of_the_text(self, mocker):
         mock_client_cls = mocker.patch(

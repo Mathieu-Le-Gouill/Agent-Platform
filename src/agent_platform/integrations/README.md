@@ -174,6 +174,7 @@ Steps:
 6. Use `asyncio.to_thread()` for blocking library calls
 7. Translate all failures to `ProviderError` from `core/errors.py`
 8. Register the class in the domain's `_PROVIDERS` map and add its `<domain>-<provider>` extra (see Integration Conventions)
+9. An `llm` provider built on `NativeLLMProvider` reports usage to usage limits for free. If its `_stream` can stop after the vendor has reported some usage, wrap the body in `try`/`finally` and call `_record_unfinished_stream(usage)` when the stream did not finish, as the Anthropic and Google providers do. A provider that extends `BaseLLMProvider` directly must call `core.usage.check_before_request()` before each call and `record_llm_usage()` after each response, or its calls go uncounted.
 
 ### Add a new domain
 

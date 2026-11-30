@@ -11,6 +11,7 @@ from agent_platform.core.interfaces.llm.fallback import (
 )
 from agent_platform.core.resilience import CircuitState, RateLimiter
 from agent_platform.core.schemas.message import Prompt
+from agent_platform.core.usage import Usage, UsageLimitExceeded
 from agent_platform.integrations.llm.openai.provider import OpenAILLM
 from tests.helpers import (
     make_fake_llm_response,
@@ -35,6 +36,61 @@ class TestConstruction:
     def test_requires_at_least_one_entry(self):
         with pytest.raises(ValueError, match="at least one entry"):
             FallbackLLMProvider([])
+
+
+def _limit_error() -> UsageLimitExceeded:
+    return UsageLimitExceeded(
+        "limit", scope="run", limit_name="request_limit", limit=1, usage=Usage()
+    )
+
+
+class TestUsageLimitIsNotFallenThrough:
+    def _chain(self, primary, secondary) -> FallbackLLMProvider:
+        return FallbackLLMProvider(
+            [
+                FallbackEntry(provider=primary, model="model-a"),
+                FallbackEntry(provider=secondary, model="model-b"),
+            ]
+        )
+
+    def test_generate(self, prompt):
+        primary, secondary = _mock_provider(), _mock_provider()
+        error = _limit_error()
+        primary.generate.side_effect = error
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            self._chain(primary, secondary).generate(prompt)
+
+        assert caught.value is error
+        secondary.generate.assert_not_called()
+
+    async def test_agenerate(self, prompt):
+        primary, secondary = _mock_provider(), _mock_provider()
+        error = _limit_error()
+        primary.agenerate.side_effect = error
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            await self._chain(primary, secondary).agenerate(prompt)
+
+        assert caught.value is error
+        secondary.agenerate.assert_not_called()
+
+    async def test_stream(self, prompt):
+        primary, secondary = _mock_provider(), _mock_provider()
+        error = _limit_error()
+
+        async def refused(*args, **kwargs):
+            raise error
+            yield
+
+        primary.stream.side_effect = refused
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            async for _ in self._chain(primary, secondary).stream(prompt):
+                pass
+
+        assert caught.value is error
+        secondary.stream.assert_not_called()
 
 
 class TestAgenerate:

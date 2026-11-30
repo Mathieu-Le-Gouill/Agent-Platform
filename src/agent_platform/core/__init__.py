@@ -67,8 +67,20 @@ from agent_platform.core.schemas import (
     VideoFormat,
     model_schema,
 )
+from agent_platform.core.usage import (
+    Usage,
+    UsageLimitExceeded,
+    UsageLimits,
+    UsageTally,
+    usage_budget,
+)
 
 __all__ = [
+    "Usage",
+    "UsageLimitExceeded",
+    "UsageLimits",
+    "UsageTally",
+    "usage_budget",
     "Entity",
     "Timestamped",
     "PlatformError",

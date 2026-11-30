@@ -33,6 +33,7 @@ from agent_platform.core.schemas.message import (
 )
 from agent_platform.core.schemas.token import TokenUsage
 from agent_platform.core.token_usage import TokenUsageAggregator
+from agent_platform.core.usage import Usage, UsageLimitExceeded
 from agent_platform.integrations.llm.openai.provider import OpenAILLM
 from tests.helpers import (
     make_fake_llm_response,
@@ -276,6 +277,42 @@ class TestAgentThink:
         )
         with pytest.raises(AgentThinkError, match="empty response"):
             await agent.think([UserMessage(content="Hi")])
+
+    async def test_an_empty_response_is_still_recorded(self, mock_llm):
+        aggregator = TokenUsageAggregator()
+        agent = Agent(name="a", llm=mock_llm, token_usage_aggregator=aggregator)
+        mock_llm.agenerate.return_value = LLMResponse(
+            message=None, usage=TokenUsage(input_tokens=7), model="test"
+        )
+
+        with pytest.raises(AgentThinkError):
+            await agent.think([UserMessage(content="Hi")])
+
+        assert agent.token_usage == TokenUsage(input_tokens=7)
+
+    async def test_a_usage_limit_passes_through_unwrapped(self, mock_llm):
+        aggregator = TokenUsageAggregator()
+        agent = Agent(name="a", llm=mock_llm, token_usage_aggregator=aggregator)
+        response = LLMResponse(
+            message=AssistantMessage(content="paid"),
+            usage=TokenUsage(input_tokens=9),
+            model="test",
+        )
+        error = UsageLimitExceeded(
+            "limit",
+            scope="run",
+            limit_name="total_tokens_limit",
+            limit=1,
+            usage=Usage(),
+            last_response=response,
+        )
+        mock_llm.agenerate.side_effect = error
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            await agent.think([UserMessage(content="Hi")])
+
+        assert caught.value is error
+        assert agent.token_usage == TokenUsage(input_tokens=9)
 
     @pytest.mark.asyncio
     async def test_think_cancelled_error_propagates(self, agent, mock_llm):

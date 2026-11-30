@@ -916,7 +916,7 @@ class TestAnthropicLLMStream:
 
         assert len(results) == 1
         assert results[0].delta == ""
-        assert results[0].usage is None
+        assert results[0].usage == TokenUsage()
         assert results[0].finish_reason == FinishReason.UNKNOWN
 
     async def test_stream_with_tools_yields_tool_call_deltas(self, mocker):
