@@ -164,7 +164,7 @@ One execution of a Workflow, identified by a run id that must be unique.
 _Avoid_: Execution, job, instance
 
 **Checkpoint**:
-The saved record of a Run after a Node, naming the next Node, the State and the steps taken so far, from which the Run can resume.
+The saved record of a Run after a Node, naming the next Node, the State, the steps taken so far and the Run's Usage, from which the Run can resume.
 _Avoid_: Snapshot, save point
 
 ## Evals

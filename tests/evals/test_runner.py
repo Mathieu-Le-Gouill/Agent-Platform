@@ -2,9 +2,13 @@ import asyncio
 
 import pytest
 
+from agent_platform.core.schemas.message import Prompt
 from agent_platform.core.schemas.score import Score
+from agent_platform.core.schemas.usage import Usage
+from agent_platform.core.usage import UsageLimitExceeded, UsageLimits, usage_budget
 from agent_platform.evals.runner import EvalRunner
 from agent_platform.evals.schemas import EvalCase, EvalOutput
+from tests.helpers.usage import ScriptedLLM, usage_response
 
 
 class _StubScorer:
@@ -103,6 +107,74 @@ class TestEvalRunnerCancellation:
 
         with pytest.raises(asyncio.CancelledError):
             await runner.arun(_dataset(EvalCase(id="a", input="x")))
+
+
+def _limit(scope: str) -> UsageLimitExceeded:
+    return UsageLimitExceeded(
+        "limit", scope=scope, limit_name="request_limit", limit=1, usage=Usage()
+    )
+
+
+class TestEvalRunnerUsageLimits:
+    @pytest.mark.parametrize("scope", ["run", "conversation"])
+    async def test_a_case_level_limit_fails_only_its_case(self, scope):
+        async def target(case):
+            if case.id == "limited":
+                raise _limit(scope)
+            return EvalOutput(text="ok")
+
+        runner = EvalRunner(target, [_StubScorer(1.0)])
+        report = await runner.arun(
+            _dataset(EvalCase(id="ok", input="x"), EvalCase(id="limited", input="y"))
+        )
+
+        results = {r.case_id: r for r in report.results}
+        assert results["ok"].passed is True
+        assert results["limited"].passed is False
+        assert results["limited"].error == "limit"
+
+    async def test_a_budget_limit_aborts_the_run_and_cancels_running_cases(self):
+        cancelled = asyncio.Event()
+
+        async def target(case):
+            if case.id == "limited":
+                await asyncio.sleep(0)  # let the slow case start first
+                raise _limit("budget")
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        runner = EvalRunner(target, [_StubScorer(1.0)])
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            await runner.arun(
+                _dataset(
+                    EvalCase(id="slow", input="x"), EvalCase(id="limited", input="y")
+                )
+            )
+
+        assert caught.value.scope == "budget"
+        assert cancelled.is_set()
+
+    async def test_a_host_budget_caps_model_calls_across_cases(self):
+        llm = ScriptedLLM([usage_response("ok"), usage_response("never")])
+
+        async def target(case):
+            response = await llm.agenerate(Prompt.build(system="judge"))
+            return EvalOutput(text=response.message.text)
+
+        runner = EvalRunner(target, [_StubScorer(1.0)], concurrency=1)
+
+        with usage_budget(UsageLimits(request_limit=1)) as budget:
+            with pytest.raises(UsageLimitExceeded):
+                await runner.arun(
+                    _dataset(EvalCase(id="a", input="x"), EvalCase(id="b", input="y"))
+                )
+
+        assert budget.usage.requests == 1
+        assert llm.vendor_calls == 1
 
 
 class TestEvalRunnerConcurrency:
