@@ -126,7 +126,7 @@ What model, embedding and tool calls consumed: billed tokens (cached input and r
 _Avoid_: Cost (reserved for money), consumption, quota
 
 **Usage Limit**:
-An opt-in cap on one kind of Usage within a Usage Scope; passing it stops the work with `UsageLimitExceeded`. A soft cap: the response that crosses a token limit is already billed.
+An opt-in cap on one kind of Usage within a Usage Scope; passing it stops the work with `UsageLimitExceeded`. A soft cap: the response that crosses a token or cost limit is already billed.
 _Avoid_: Quota, rate limit (a calls-per-second throttle), budget (for a single cap)
 
 **Usage Scope**:

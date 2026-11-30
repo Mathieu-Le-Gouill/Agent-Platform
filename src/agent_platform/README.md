@@ -138,3 +138,5 @@ so this is the only code needed, no new registry, no per-domain dict.
 | Issue | Location | Status |
 |---|---|---|
 | No graph-level parallel edges (one node at a time; concurrency only inside a node via `fan_out`) | `workflows/graph.py` | Tracked in `workflows/README.md` |
+| Usage limits are a soft cap; non-token billed services, unreported usage and host-written providers escape them | `core/usage.py` | Known limits in `core/README.md` |
+| Two usage accounting paths: `Agent.token_usage` (returned by `/chat`, the agent's own calls) vs `ConversationAgent.usage` (every call of the turn) | `core/token_usage.py`, `core/usage.py` | Follow-up: expose `usage` in the API or merge the aggregator into the scopes |

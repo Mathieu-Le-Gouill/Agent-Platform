@@ -102,8 +102,9 @@ between two nodes:
   the run across restarts. A budget that already counted that usage (the same
   tally, reused after an in-process interruption) counts it twice, erring
   toward the limit.
-- When a node fails, the checkpoint is saved again pointing at that node, with
-  the usage it spent, so a resume retries it and still counts what it billed.
+- When a node (or the router after it) fails, the checkpoint is saved again
+  pointing at that node, with the usage it spent, so a resume retries it and
+  still counts what it billed.
   A save that fails then is logged, and the node's error is raised.
 - The stored `usage.cost` is priced by `compile(cost_estimator=...)`. A
   checkpointed run (`arun` or `resume` with a checkpointer) inside a budget

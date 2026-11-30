@@ -243,7 +243,14 @@ LLM providers report through two functions. `check_before_request(model)` runs b
 
 `UsageLimitExceeded` (`code="usage_limit_exceeded"`, not retryable) carries `scope`, `limit_name`, `limit` and `usage`, plus `last_response`/`last_message` when a billed response crossed the limit. It is the one error every layer re-raises unchanged: the agent loop, the tool registry, `safe_call`/`safe_stream` and `FallbackLLMProvider` never wrap it or fall through it. So a host catches one type wherever the limit was hit. `FallbackLLMProvider` does not fall through `UnpricedModelError` either: a missing price is the host's configuration, which the next entry would not fix.
 
-The limits are a soft cap. The response that crosses a token or cost limit is already billed, so set `max_tokens` to bound one call. Concurrent calls under one tally all pass the check before any is recorded. A failed call that reported no usage is not counted, and with token limits set, a response reporting no usage logs one warning per tally.
+**Known limits** (documented, not fixed):
+
+- **Soft cap.** The response that crosses a token or cost limit is already billed, so set `max_tokens` to bound one call. Concurrent calls under one tally all pass the check before any is recorded, so together they can overshoot.
+- **Unreported usage.** A failed vendor call that was billed but reported no usage is not counted; with token limits set, a response reporting no usage logs one warning per tally. An abandoned stream (consumer `break`, client disconnect) records what the vendor reported so far only for Anthropic and Google; OpenAI-compatible, Hugging Face, Mistral and Ollama streams report usage only at the end, so an abandoned one records nothing.
+- **Uncovered calls.** A host-written provider that does not call `check_before_request`/`record_llm_usage` is invisible to the limits. Services billed by something other than tokens (reranking, OCR, speech, image generation, translation, moderation) report no usage, and `cost_limit` does not cover them.
+- **Pricing.** `StaticPricingTable` matches model ids exactly, so every id a call can name (fallback, embedding, and the dated ids batch results carry) needs an entry under a `cost_limit`. Batch results count at the full price, an overestimate of the batch discount, and fetching the same batch twice counts it twice.
+- **Double counting on resume.** A resumed workflow run adds its stored usage to the budgets it runs in, so a budget that already counted it counts it twice (see `workflows/README.md`).
+- **Two accounting paths.** `TokenUsageAggregator`/`Agent.token_usage` (what `/chat` returns) counts only the agent's own calls; the conversation tally (`ConversationAgent.usage`) counts every call of the turn. Merging them is follow-up debt.
 
 ## How to Extend
 
