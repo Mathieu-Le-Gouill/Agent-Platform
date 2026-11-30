@@ -34,13 +34,14 @@ A layer imports any layer below it and none above (enforced by `lint-imports`), 
 
 ### `core/`: Foundation
 
-Near-zero external dependencies. Everything here is pure Python, `pydantic`, `abc`, `typing`, `uuid`, `datetime`, with no exceptions: observability is defined here only as the `BaseTracer`/`Span` contract plus its no-op default, and every real backend (Langfuse today) lives in `integrations/tracing/`.
+Near-zero external dependencies. No third-party package beyond `pydantic`, with no exceptions; standard-library helpers such as `json`/`base64` are allowed. Observability is defined here only as the `BaseTracer`/`Span` contract plus its no-op default, and every real backend (Langfuse today) lives in `integrations/tracing/`.
 
 | Path | Contents |
 |---|---|
 | `core/base.py` | `Entity` (UUID mixin), `Timestamped` |
 | `core/config.py` | `ProviderConfig`, the base class every `core/interfaces/<domain>/config.py` extends; `ModelConfig`, a `ProviderConfig` subclass adding `model: str` for model-backed domains (llm, embeddings, reranking, speech, image_generation); `RequestOptions`, a `ProviderConfig` subclass adding `timeout`/`max_retries`, mixed in by network-bound domains' configs, alongside `ModelConfig` where the domain has one (currently `llm`, `embeddings`, `reranking`, `speech`, `image_generation`, `translation`, `ocr`, `vector_store`, `moderation`, `mcp`) |
-| `core/errors.py` | `PlatformError` hierarchy, `ProviderError`, `ConfigError`, `NotFoundError`, `ValidationError`, `MissingCredentialError`, `RecoveryExhausted`; each carries `code`, `retryable`, `retry_after`, `context`. Subtrees live elsewhere: `LLMError` in `interfaces/llm/errors.py`, `AgentError`/`ToolError` in `agents/`. `retry.py`'s `with_retry(translate=)` turns each failed attempt into a `PlatformError` before the retry decision; non-LLM providers pass `integrations/sdk_errors.py::translate_sdk_error` |
+| `core/errors.py` | `PlatformError` hierarchy, `ProviderError`, `ConfigError`, `NotFoundError`, `ValidationError` (with `RecordFormatError` and its `UnsupportedFormatVersionError` for unreadable stored records), `MissingCredentialError`, `RecoveryExhausted`; each carries `code`, `retryable`, `retry_after`, `context`. Subtrees live elsewhere: `LLMError` in `interfaces/llm/errors.py`, `AgentError`/`ToolError` in `agents/`. `retry.py`'s `with_retry(translate=)` turns each failed attempt into a `PlatformError` before the retry decision; non-LLM providers pass `integrations/sdk_errors.py::translate_sdk_error` |
+| `core/persistence.py`, `core/codec.py` | `Checkpointer[StateT]` protocol (`save`/`load`/`delete` of a whole record) with `InMemoryCheckpointer`; `RecordCodec`, the versioned JSON format (`format_version` envelope, base64 bytes, upgrade chain) durable backends such as `integrations/persistence/sqlite/` store records in |
 | `core/credentials.py` | `Credentials` (secrets only, e.g. `api_key`), `ClientOptions` (non-secret construction-time transport settings: `base_url`, `timeout`, `max_retries`) |
 | `core/interfaces/tracing/` | Backend-agnostic tracing contract: `BaseTracer`, the `Span` protocol (`set_attribute()`, `record_error()`, `trace_id`, `span_id`), and the `NoOpTracer`/`NoOpSpan` default |
 | `core/observability/` | What call sites use: typed `Observation`s describing what the platform observed in its own vocabulary (`observations.py`: `LLMCall`, `ToolRun`, `AgentRun`, `GuardrailCheck`, `WorkflowNode`, `PipelineRun`, ...), the `Fact` annotation and `flatten()` that derive span attributes and payload policy from them (`facts.py`), the `observe()`/`emit()`/`current()` runtime, the tracer registry, opt-in payload capture, and `@traced`. No backend name appears here: `integrations/tracing/langfuse/mapping.py` maps the platform's vocabulary onto Langfuse fields |
@@ -57,6 +58,7 @@ All models are `pydantic.BaseModel`. Frozen where appropriate.
 | `chunk.py` | `Chunk` hierarchy, `TextChunk`, `AudioChunk`, `VideoChunk` |
 | `message.py` | Chat messages, `SystemMessage`, `UserMessage`, `AssistantMessage`, `ToolMessage`, `ToolCall`, `ToolResult`, `Prompt` |
 | `conversation.py` | `Utterance` (speaker, text, timestamps, confidence), `Transcript` |
+| `conversation_record.py` | `ConversationRecord`: the messages and cumulative `TokenUsage` a `ConversationAgent` persists, with its format version |
 | `embedding.py` | `Embedding` with vector, norm, dimension helpers |
 | `score.py` | `Score` with kind, bounds, normalization |
 | `token.py` | `TokenUsage` with addition, total |
@@ -66,7 +68,7 @@ All models are `pydantic.BaseModel`. Frozen where appropriate.
 
 ### `integrations/`: Service Adapters
 
-One `integrations/<domain>/<provider>/` package per vendor, implementing that domain's `core/interfaces` ABC and re-exported lazily through the domain's `_PROVIDERS` map. Layout, conventions and how to add a provider or a domain: `integrations/README.md`.
+One `integrations/<domain>/<provider>/` package per vendor, implementing that domain's `core/interfaces` ABC (or, for `persistence/`, the `core/persistence.py` protocol) and re-exported lazily through the domain's `_PROVIDERS` map. Layout, conventions and how to add a provider or a domain: `integrations/README.md`.
 
 ### `components/`: Composable Units
 

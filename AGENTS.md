@@ -41,7 +41,7 @@ Purpose only, enough to know which README to open next.
 | Path | Purpose | Has local README? |
 |---|---|---|
 | `src/agent_platform/core/` | Near-zero-dependency foundation: ABCs, Pydantic schemas, error hierarchy, credentials, the backend-agnostic tracing contract, and the typed observations (`observability/`) every layer records through | yes |
-| `src/agent_platform/integrations/` | Provider adapters per domain (llm, embeddings, vector_store, reranking, ocr, speech_to_text, translation, vad, chunking, clustering, loader, image_generation, classification, dataset, moderation, mcp, tracing), 17 domains | yes |
+| `src/agent_platform/integrations/` | Provider adapters per domain (llm, embeddings, vector_store, reranking, ocr, speech_to_text, translation, vad, chunking, clustering, loader, image_generation, classification, dataset, moderation, mcp, tracing, persistence), 18 domains | yes |
 | `src/agent_platform/components/` | Reusable processing units wrapping one or more integrations (`Chunker`, `Embedder`, `Reranker`, classifiers) | yes |
 | `src/agent_platform/pipelines/` | Multi-step orchestration flows composing components (ingestion, RAG, speech translation) | yes |
 | `src/agent_platform/agents/` | Single-agent composition: `Agent`, `AgentExecutor`, `ConversationAgent`, `ToolRegistry`, tools (incl. MCP), guardrails | yes |
@@ -159,7 +159,7 @@ a version change is deliberate: `uv lock --upgrade-package <name>` (or
 
 | Want to add | Start here |
 |---|---|
-| New LLM / embedding / OCR / vector store / … provider | `integrations/<domain>/<new_provider>/` implementing `core/interfaces/<domain>/base.py`, steps in `integrations/README.md` "How to Extend" (incl. `_PROVIDERS` and the `pyproject.toml` extra) |
+| New LLM / embedding / OCR / vector store / … provider | `integrations/<domain>/<new_provider>/` implementing `core/interfaces/<domain>/base.py` (`persistence/` implements the `core/persistence.py` protocol instead and has no config), steps in `integrations/README.md` "How to Extend" (incl. `_PROVIDERS` and the `pyproject.toml` extra) |
 | New processing unit | `components/<stage>/<name>/component.py` subclassing `Component[InputT, OutputT]`, in the stage of the pipeline step it serves (rule in `components/README.md`) |
 | New orchestration flow | `pipelines/<name>.py` composing existing components, see `pipelines/README.md` |
 | New agent tool | `agents/tools/<name>/tool.py` implementing the `Tool` protocol, wrapped with `safe_call()`, see `agents/README.md` |
@@ -189,8 +189,8 @@ rather than guessing silently.
   builds on `core/` only and serves `integrations/` and up; `config/` and
   `api/` are the composition root, wiring agents and providers together,
   and no layer imports them.
-- **`core/` has no external deps** beyond `pydantic`, `abc`, `typing`,
-  `uuid`, `datetime`. Observability is no exception: `core` defines
+- **`core/` has no third-party deps** beyond `pydantic`; standard-library
+  helpers such as `json`/`base64` are allowed. Observability is no exception: `core` defines
   `BaseTracer`/`Span` with no-op defaults, every backend lives in
   `integrations/tracing/`. `core/` also owns
   no backend's *vocabulary*: it records typed `Observation`s named the

@@ -85,7 +85,11 @@ async for state in workflow.arun(TriageState(messages=[UserMessage(content="..."
 Add resumability by passing `checkpointer=InMemoryCheckpointer()` (or any
 `Checkpointer[WorkflowCheckpoint[TriageState]]`, see `core/persistence.py`)
 and a `run_id` to `arun()`; an interrupted run continues via
-`workflow.resume(run_id, checkpointer)`.
+`workflow.resume(run_id, checkpointer)`. To survive a restart, use
+`SQLiteCheckpointer(path, WorkflowCheckpoint[TriageState], namespace="runs")`
+from `integrations/persistence`: it stores the checkpoint through
+`core/codec.py` (`WorkflowCheckpoint.FORMAT_VERSION`), so the state must be
+JSON-serializable through pydantic.
 
 ## What's Left to Build
 

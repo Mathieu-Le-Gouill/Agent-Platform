@@ -1,3 +1,5 @@
+from datetime import UTC, datetime, timedelta
+
 import pytest
 
 from agent_platform.core.schemas.enums import Language
@@ -19,6 +21,19 @@ class TestMessageRole:
         assert MessageRole.USER.value == "user"
         assert MessageRole.ASSISTANT.value == "assistant"
         assert MessageRole.TOOL.value == "tool"
+
+
+class TestCreatedAt:
+    @pytest.mark.parametrize(
+        "message",
+        [SystemMessage(), UserMessage(), AssistantMessage(), ToolMessage()],
+        ids=lambda m: type(m).__name__,
+    )
+    def test_defaults_to_a_timezone_aware_utc_time(self, message):
+        assert message.created_at.utcoffset() == timedelta(0)
+
+    def test_is_not_later_than_now(self):
+        assert UserMessage().created_at <= datetime.now(UTC)
 
 
 class TestToolCall:

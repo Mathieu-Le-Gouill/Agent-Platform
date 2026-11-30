@@ -10,6 +10,7 @@ __all__ = [
     "AgentMaxIterations",
     "AgentRecoveryExhausted",
     "AgentGuardrailError",
+    "ConversationSaveError",
 ]
 
 
@@ -49,3 +50,17 @@ class AgentRecoveryExhausted(AgentError):
 
 class AgentGuardrailError(AgentError):
     pass
+
+
+class ConversationSaveError(AgentError):
+    """Raised when a `ConversationAgent` turn succeeded but saving it failed.
+
+    The turn completed and stays in the agent's in-memory history, so it must
+    not be sent again: the next successful save, which writes the whole
+    record, persists it. `answer` is the turn's reply, kept as an attribute
+    rather than in `context` so generic error logging never records it.
+    """
+
+    def __init__(self, message: str = "", *, answer: str) -> None:
+        super().__init__(message, code="conversation_save_failed")
+        self.answer = answer

@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from agent_platform.core.base import Entity, Timestamped
@@ -21,11 +21,12 @@ class TestEntity:
 
 
 class TestTimestamped:
-    def test_created_at_defaults_to_now(self):
-        before = datetime.now()
+    def test_created_at_defaults_to_now_in_utc(self):
+        before = datetime.now(UTC)
         stamped = Timestamped()
-        after = datetime.now()
+        after = datetime.now(UTC)
 
+        assert stamped.created_at.utcoffset() == timedelta(0)
         assert before <= stamped.created_at <= after
 
     def test_modified_at_defaults_to_none(self):

@@ -8,15 +8,22 @@ from pydantic import BaseModel
 
 from agent_platform.agents.context import TurnCountStrategy
 from agent_platform.agents.conversation import ConversationAgent
-from agent_platform.agents.errors import AgentMaxIterations, AgentThinkError
+from agent_platform.agents.errors import (
+    AgentMaxIterations,
+    AgentThinkError,
+    ConversationSaveError,
+)
 from agent_platform.agents.tools.base import Tool
 from agent_platform.agents.tools.registry import ToolRegistry
+from agent_platform.core.errors import ProviderError
 from agent_platform.core.persistence import InMemoryCheckpointer
+from agent_platform.core.schemas.conversation_record import ConversationRecord
 from agent_platform.core.schemas.message import (
     UserMessage,
 )
 from agent_platform.core.schemas.token import TokenUsage
 from agent_platform.core.token_usage import TokenUsageAggregator
+from agent_platform.integrations.persistence import SQLiteCheckpointer
 from tests.helpers import make_fake_llm_response
 
 
@@ -379,14 +386,34 @@ class TestConversationCheckpointing:
     @pytest.mark.asyncio
     async def test_chat_saves_history_when_checkpointer_set(self, mock_llm):
         mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
-        checkpointer: InMemoryCheckpointer[list] = InMemoryCheckpointer()
+        checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
         agent = ConversationAgent(name="conv", llm=mock_llm, checkpointer=checkpointer)
 
         await agent.chat("Hi")
 
         saved = await checkpointer.load(str(agent.conversation_id))
         assert saved is not None
-        assert len(saved) == 2
+        assert len(saved.messages) == 2
+        assert saved.usage == TokenUsage(input_tokens=10, output_tokens=5)
+
+    @pytest.mark.asyncio
+    async def test_saved_record_carries_the_cumulative_usage(self, mock_llm):
+        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
+        checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
+        agent = ConversationAgent(
+            name="conv",
+            llm=mock_llm,
+            checkpointer=checkpointer,
+            token_usage_aggregator=TokenUsageAggregator(),
+        )
+
+        await agent.chat("Hi")
+        await agent.chat("Again")
+
+        saved = await checkpointer.load(str(agent.conversation_id))
+        assert saved is not None
+        assert saved.usage == TokenUsage(input_tokens=20, output_tokens=10)
+        assert saved.messages == agent.history
 
     @pytest.mark.asyncio
     async def test_no_checkpointer_by_default(self, mock_llm):
@@ -398,7 +425,7 @@ class TestConversationCheckpointing:
     @pytest.mark.asyncio
     async def test_resume_reconstructs_history(self, mock_llm):
         mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
-        checkpointer: InMemoryCheckpointer[list] = InMemoryCheckpointer()
+        checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
         original = ConversationAgent(
             name="conv", llm=mock_llm, checkpointer=checkpointer
         )
@@ -420,7 +447,7 @@ class TestConversationCheckpointing:
     async def test_resume_with_no_saved_state_starts_empty(self, mock_llm):
         from uuid import uuid4
 
-        checkpointer: InMemoryCheckpointer[list] = InMemoryCheckpointer()
+        checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
         resumed = await ConversationAgent.resume(
             conversation_id=uuid4(),
             checkpointer=checkpointer,
@@ -428,6 +455,172 @@ class TestConversationCheckpointing:
             llm=mock_llm,
         )
         assert resumed.history == []
+
+    @pytest.mark.asyncio
+    async def test_resume_restores_the_usage_into_the_aggregator(self, mock_llm):
+        cid = uuid4()
+        checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
+        saved_usage = TokenUsage(input_tokens=100, output_tokens=50)
+        await checkpointer.save(
+            str(cid),
+            ConversationRecord(messages=[UserMessage(content="Hi")], usage=saved_usage),
+        )
+        aggregator = TokenUsageAggregator()
+        aggregator.record(str(cid), TokenUsage(input_tokens=7))
+
+        resumed = await ConversationAgent.resume(
+            conversation_id=cid,
+            checkpointer=checkpointer,
+            name="conv",
+            llm=mock_llm,
+            token_usage_aggregator=aggregator,
+        )
+
+        assert resumed.token_usage == saved_usage
+        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hello")
+        await resumed.chat("Again")
+        saved = await checkpointer.load(str(cid))
+        assert saved is not None
+        assert saved.usage == TokenUsage(input_tokens=110, output_tokens=55)
+
+    @pytest.mark.asyncio
+    async def test_resume_without_aggregator_grows_the_saved_usage(self, mock_llm):
+        cid = uuid4()
+        checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
+        saved_usage = TokenUsage(input_tokens=100, output_tokens=50)
+        await checkpointer.save(str(cid), ConversationRecord(usage=saved_usage))
+        resumed = await ConversationAgent.resume(
+            conversation_id=cid, checkpointer=checkpointer, name="conv", llm=mock_llm
+        )
+        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hello")
+
+        await resumed.chat("Hi")
+
+        saved = await checkpointer.load(str(cid))
+        assert saved is not None
+        assert saved.usage == TokenUsage(input_tokens=110, output_tokens=55)
+        assert len(saved.messages) == 2
+
+    @pytest.mark.asyncio
+    async def test_saved_usage_is_cumulative_without_an_aggregator(self, mock_llm):
+        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hello")
+        checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
+        agent = ConversationAgent(name="conv", llm=mock_llm, checkpointer=checkpointer)
+
+        await agent.chat("Hi")
+        await agent.chat("Again")
+
+        saved = await checkpointer.load(str(agent.conversation_id))
+        assert saved is not None
+        assert saved.usage == TokenUsage(input_tokens=20, output_tokens=10)
+        assert agent.token_usage == TokenUsage.zero()
+
+    @pytest.mark.asyncio
+    async def test_resume_after_a_restart_with_sqlite_matches_history_and_usage(
+        self, mock_llm, tmp_path
+    ):
+        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
+        db = tmp_path / "conversations.db"
+        original = ConversationAgent(
+            name="conv",
+            llm=mock_llm,
+            checkpointer=SQLiteCheckpointer(db, ConversationRecord, namespace="c"),
+            token_usage_aggregator=TokenUsageAggregator(),
+        )
+        await original.chat("Hi")
+
+        resumed = await ConversationAgent.resume(
+            conversation_id=original.conversation_id,
+            checkpointer=SQLiteCheckpointer(db, ConversationRecord, namespace="c"),
+            name="conv",
+            llm=mock_llm,
+            token_usage_aggregator=TokenUsageAggregator(),
+        )
+
+        assert resumed.history == original.history
+        assert resumed.token_usage == original.token_usage
+        assert resumed.token_usage == TokenUsage(input_tokens=10, output_tokens=5)
+
+
+class _FailingOnceCheckpointer(InMemoryCheckpointer[ConversationRecord]):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_next = True
+
+    async def save(self, key: str, state: ConversationRecord) -> None:
+        if self.fail_next:
+            self.fail_next = False
+            raise ProviderError("database is locked", retryable=True)
+        await super().save(key, state)
+
+
+class TestConversationSaveFailure:
+    @pytest.mark.asyncio
+    async def test_a_failed_save_after_a_successful_turn_raises_with_the_answer(
+        self, mock_llm
+    ):
+        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
+        checkpointer = _FailingOnceCheckpointer()
+        agent = ConversationAgent(name="conv", llm=mock_llm, checkpointer=checkpointer)
+
+        with pytest.raises(ConversationSaveError) as caught:
+            await agent.chat("Hi")
+
+        assert caught.value.answer == "Hi back"
+        assert "Hi back" not in str(caught.value.context)
+        assert isinstance(caught.value.__cause__, ProviderError)
+        assert [m.text for m in agent.history] == ["Hi", "Hi back"]
+        assert await checkpointer.load(str(agent.conversation_id)) is None
+
+    @pytest.mark.asyncio
+    async def test_the_next_successful_save_persists_the_unsaved_turn(self, mock_llm):
+        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
+        checkpointer = _FailingOnceCheckpointer()
+        agent = ConversationAgent(name="conv", llm=mock_llm, checkpointer=checkpointer)
+        with pytest.raises(ConversationSaveError):
+            await agent.chat("Hi")
+
+        await agent.chat("Again")
+
+        saved = await checkpointer.load(str(agent.conversation_id))
+        assert saved is not None
+        assert [m.text for m in saved.messages] == ["Hi", "Hi back", "Again", "Hi back"]
+
+
+class TestConversationTurnLock:
+    @pytest.mark.asyncio
+    async def test_overlapping_chats_both_land_in_history_in_order(self, mock_llm):
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        calls: list[str] = []
+
+        async def gen(**kwargs):
+            last = kwargs["prompt"].messages[-1].text
+            calls.append(last)
+            if last == "first":
+                first_started.set()
+                await release_first.wait()
+            return make_fake_llm_response(content=f"answer to {last}")
+
+        mock_llm.agenerate.side_effect = gen
+        checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
+        agent = ConversationAgent(name="conv", llm=mock_llm, checkpointer=checkpointer)
+
+        first = asyncio.create_task(agent.chat("first"))
+        await asyncio.wait_for(first_started.wait(), timeout=1)
+        second = asyncio.create_task(agent.chat("second"))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert calls == ["first"]
+        release_first.set()
+        answers = await asyncio.gather(first, second)
+
+        assert answers == ["answer to first", "answer to second"]
+        expected = ["first", "answer to first", "second", "answer to second"]
+        assert [m.text for m in agent.history] == expected
+        saved = await checkpointer.load(str(agent.conversation_id))
+        assert saved is not None
+        assert [m.text for m in saved.messages] == expected
 
 
 class TestConversationTokenUsage:
@@ -601,6 +794,7 @@ class TestConversationFailedTurn:
             llm=mock_llm,
             tool_registry=registry,
             checkpointer=checkpointer,
+            token_usage_aggregator=TokenUsageAggregator(),
         )
 
         with pytest.raises(AgentThinkError):
@@ -609,7 +803,8 @@ class TestConversationFailedTurn:
         expected = ["user", "assistant", "tool"]
         assert _roles(agent.history) == expected
         saved = await checkpointer.load(str(agent.conversation_id))
-        assert _roles(saved) == expected
+        assert _roles(saved.messages) == expected
+        assert saved.usage == TokenUsage(input_tokens=10, output_tokens=5)
 
         mock_llm.agenerate.side_effect = None
         mock_llm.agenerate.return_value = make_fake_llm_response(content="fine")
@@ -636,7 +831,7 @@ class TestConversationFailedTurn:
         expected = ["user", "assistant", "tool"]
         assert _roles(agent.history) == expected
         saved = await checkpointer.load(str(agent.conversation_id))
-        assert _roles(saved) == expected
+        assert _roles(saved.messages) == expected
 
     @pytest.mark.asyncio
     async def test_a_cancelled_act_leaves_no_tool_call_without_results(self, mock_llm):
