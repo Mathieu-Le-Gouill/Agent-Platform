@@ -19,6 +19,7 @@ from agent_platform.core.schemas.chunk import (
 )
 from agent_platform.core.schemas.cluster import Cluster
 from agent_platform.core.schemas.conversation import Transcript, Utterance
+from agent_platform.core.schemas.conversation_record import ConversationRecord
 from agent_platform.core.schemas.dimensions import Dimensions
 from agent_platform.core.schemas.document import (
     AudioDocument,
@@ -121,6 +122,7 @@ __all__ = [
     "Message",
     "Utterance",
     "Transcript",
+    "ConversationRecord",
     "ClassificationPrediction",
     "ClassificationResult",
     "ClassificationResponse",

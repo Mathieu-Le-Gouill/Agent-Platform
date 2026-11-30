@@ -14,7 +14,8 @@ core/
 ├── retry.py          # retry_async()/retry_sync() per-call retry and the with_retry(translate=) decorator: exponential backoff, honors PlatformError.retryable, translates each failed attempt first when given `translate`; retry_once_on_invalid(): run, check, corrective retry once, else RecoveryExhausted
 ├── resilience.py     # CircuitBreaker (open/half-open/closed state machine), RateLimiter (token bucket)
 ├── middleware.py     # Middleware protocol + MiddlewarePipeline: generic pre/post hooks around a typed operation
-├── persistence.py    # Checkpointer[StateT] protocol + InMemoryCheckpointer
+├── persistence.py    # Checkpointer[StateT] protocol (save/load/delete) + InMemoryCheckpointer
+├── codec.py          # RecordCodec: versioned JSON envelope for stored records, base64 bytes, upgrade chain
 ├── token_usage.py    # TokenUsageAggregator: accumulates TokenUsage per string key
 ├── credentials.py    # Credentials (secrets only, e.g. api_key), ClientOptions (base_url/timeout/max_retries)
 ├── observability/    # What the platform observed, in its own vocabulary (the contract lives in interfaces/tracing/)
@@ -57,6 +58,7 @@ core/
     ├── cluster.py
     ├── message.py
     ├── conversation.py
+    ├── conversation_record.py  # ConversationRecord: what a ConversationAgent persists (messages + cumulative usage)
     ├── mcp.py        # MCPToolSpec: one MCP server tool's name/description/raw JSON Schema
     ├── bounding_box.py
     ├── dimensions.py
@@ -112,6 +114,8 @@ PlatformError
 ├── ConfigError
 ├── NotFoundError
 ├── ValidationError
+│   └── RecordFormatError       (stored record unreadable: bad JSON, envelope or payload)
+│       └── UnsupportedFormatVersionError  (written by a newer format version)
 ├── MissingCredentialError
 ├── RecoveryExhausted          (one corrective retry still failed; carries `last_result`)
 │   └── StructuredOutputError  (`interfaces/llm/structured.py`; adds summed `usage`)
@@ -201,11 +205,24 @@ Sits alongside `retry.py` rather than replacing it: `with_retry()` retries a sin
 
 ### `persistence.py`: Checkpointing
 
-`Checkpointer[StateT]` is a `Protocol` with `async save(key, state) -> None` and `async load(key) -> StateT | None`. `InMemoryCheckpointer[StateT]` is the default implementation, a plain dict keyed by `key`. Generic over `StateT`, so it works for a `ConversationAgent` session or a `workflows/` run alike; a real backend (Redis, a DB table) implements the same protocol.
+`Checkpointer[StateT]` is a `Protocol` with `async save(key, state) -> None`, `async load(key) -> StateT | None` and `async delete(key) -> None` (a missing key is a no-op). Each call saves or loads the whole record, and the last writer wins (no revision check), so callers keep a single writer per key: one `ConversationAgent` per conversation, one process per workflow run. `InMemoryCheckpointer[StateT]` is the default implementation, a plain dict keyed by `key` that stores objects as they are, with no serialization. Generic over `StateT`, so it works for a `ConversationAgent` conversation (`Checkpointer[ConversationRecord]`) or a `workflows/` run (`Checkpointer[WorkflowCheckpoint[S]]`) alike. `integrations/persistence/sqlite/` is the reference durable backend; any other store (Redis, Postgres) implements the same three methods and encodes records with `codec.py`.
+
+### `codec.py`: Versioned Record Format
+
+`RecordCodec(record_type)` turns a record into JSON and back through a pydantic `TypeAdapter`, so a generic type decodes through its concrete parametrization (`RecordCodec(WorkflowCheckpoint[MyState])`). `encode`/`decode` use the envelope `{"format_version": <int>, "payload": <JSON>}`; `encode_payload`/`decode_payload(format_version, payload)` handle the payload alone, for a store that keeps the version in its own column.
+
+- **The record type owns its version.** `FORMAT_VERSION: ClassVar[int]` (1 when absent) is what `encode` writes. `FORMAT_UPGRADES: ClassVar[Mapping[int, Callable]]` maps a version `n` to a function that turns a version-`n` payload into a version-`n+1` one. An upgrade receives the payload as stored, plain JSON values still in tagged form: a bytes value is `{"__codec__": "bytes", "value": ...}` and an escaped dict is `{"__codec__": "dict", "value": {...}}` (see Bytes below), and it must return the same form; `decode` chains them up to the current version (tolerant reader). Bump the version and add an upgrade only for a change an old payload cannot validate against (a rename, a new required field); a new field with a default needs neither.
+- **Errors.** A version newer than `FORMAT_VERSION` raises `UnsupportedFormatVersionError` (its `context` carries both versions): the store was written by a newer release. Invalid JSON, a missing envelope key, a non-integer or negative version, a missing upgrade step, an upgrade that fails on the payload, and a payload that does not validate all raise `RecordFormatError`; so does a record that cannot be encoded. No raw pydantic or `json` error escapes. Messages never quote stored content: a validation failure gives only the count and types of its errors, an upgrade failure only the exception type; the original stays on `__cause__`.
+- **Bytes.** Pydantic writes `bytes` into JSON as UTF-8, which fails on image and audio content. The codec writes every bytes value as `{"__codec__": "bytes", "value": "<base64>"}` and turns it back into bytes before validation, so `ImageDocument`/`AudioDocument` content round-trips exactly without changing any model's own `model_dump_json`. `__codec__` is the one reserved key: a dict of the record that itself contains it as a str or bytes key (model output in `ToolCall.arguments`, say) is escaped as `{"__codec__": "dict", "value": {...}}`, so stored data never passes for a tag and every dict round-trips. JSON keys are text, so a bytes dict key comes back as its UTF-8 str. NaN, `inf` and `-inf` (which pydantic would write as `null`, and which standard JSON cannot spell) are stored as `{"__codec__": "float", "value": "nan" | "inf" | "-inf"}` and come back as floats, in typed fields and inside `Any` values alike; the stored JSON stays standard. A tagged value of an unknown kind or shape raises `RecordFormatError`.
+- JSON output is ASCII, so a lone surrogate in a string is escaped (`\ud800`) and round-trips; a record nested deeper than the Python recursion limit raises `RecordFormatError` on encode and decode.
+- JSON loses Python-only types inside `Any` fields (a `datetime` in `metadata` comes back as a string, a tuple as a list), as with any JSON store.
+- The codec dumps the record in python mode and writes the JSON itself, so json-only serializers (`field_serializer(..., when_used="json")`, `PlainSerializer(when_used="json")`) and a model's `ser_json_*` config do not apply: the stored form is the python-mode dump, and a value that only such a serializer can turn into JSON raises `RecordFormatError` on encode.
+
+It uses the standard library's `json` and `base64` beside pydantic, and does no IO.
 
 ### `token_usage.py`: Token Accounting
 
-`TokenUsageAggregator` accumulates `TokenUsage` (see `schemas/token.py`) under an arbitrary string key via `record(key, usage)`, using `TokenUsage.__add__`. `total_for(key)` returns that key's running total (`TokenUsage.zero()` if unseen), `grand_total()` sums across every key, `keys()` lists recorded keys. No opinion on what the key means, a conversation id, a session id, a workflow-run id all work the same way. Wired into `agents/agent.py::Agent` (optional `token_usage_aggregator`/`usage_key` constructor params, recorded after every `_generate()`/`think_stream()` call) and exposed via `Agent.token_usage`; `ConversationAgent` passes its own `conversation_id` as the key, so `agent.token_usage` is the running total for that conversation. `config/container.py::build_agent` wires one in by default; `api/app.py`'s `/chat` route returns it as `ChatResponse.usage`.
+`TokenUsageAggregator` accumulates `TokenUsage` (see `schemas/token.py`) under an arbitrary string key via `record(key, usage)`, using `TokenUsage.__add__`. `total_for(key)` returns that key's running total (`TokenUsage.zero()` if unseen), `restore(key, usage)` replaces it (how `ConversationAgent.resume` brings back a saved conversation's usage), `grand_total()` sums across every key, `keys()` lists recorded keys. No opinion on what the key means, a conversation id, a session id, a workflow-run id all work the same way. Wired into `agents/agent.py::Agent` (optional `token_usage_aggregator`/`usage_key` constructor params, recorded after every `_generate()`/`think_stream()` call) and exposed via `Agent.token_usage`; `ConversationAgent` passes its own `conversation_id` as the key, so `agent.token_usage` is the running total for that conversation. `config/container.py::build_agent` wires one in by default; `api/app.py`'s `/chat` route returns it as `ChatResponse.usage`.
 
 ## How to Extend
 
@@ -245,5 +262,6 @@ core/interfaces/<new_domain>/
 ## Constraints
 
 - **No imports from `integrations/`, `components/`, `pipelines/`, `agents/`, `workflows/` or `evals/`**
-- **No external library imports** (no langchain, no openai, no opentelemetry, etc.), only `pydantic`, `abc`, `typing`, `uuid`, `datetime`
+- **No third-party imports beyond `pydantic`** (no langchain, no openai, no opentelemetry, etc.); standard-library helpers such as `json`/`base64` are allowed
+- Default timestamps (`Timestamped.created_at`, `BaseMessage.created_at`) are timezone-aware UTC (`datetime.now(UTC)`); compare them only with aware datetimes
 - ABCs use `Generic` TypeVars for type safety where appropriate

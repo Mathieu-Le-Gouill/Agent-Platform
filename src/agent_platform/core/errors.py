@@ -18,6 +18,8 @@ __all__ = [
     "ValidationError",
     "MissingCredentialError",
     "RecoveryExhausted",
+    "RecordFormatError",
+    "UnsupportedFormatVersionError",
     # Utilities
     "require_secret",
     "error_logged",
@@ -66,6 +68,16 @@ class ValidationError(PlatformError):
 
 class MissingCredentialError(PlatformError):
     pass
+
+
+class RecordFormatError(ValidationError):
+    """A persisted record that this code cannot read: malformed JSON, a broken
+    envelope, or a payload that does not match the record type."""
+
+
+class UnsupportedFormatVersionError(RecordFormatError):
+    """A persisted record written in a newer format version than this code knows,
+    typically by a newer release of the platform sharing the same store."""
 
 
 class RecoveryExhausted(PlatformError):

@@ -113,6 +113,14 @@ _Avoid_: Request id, dedup key
 **Partial History**:
 What a Conversation keeps after a failed turn: the completed Tool Calls and their results, without the unanswered request.
 
+**Conversation Record**:
+What a Conversation saves after each turn, failed ones included: its history and its cumulative token usage, from which a restarted process resumes it.
+_Avoid_: Session, snapshot, Checkpoint (reserved for Workflow Runs)
+
+**Format Version**:
+The number a saved record carries to say which shape its content has, so a newer release can still read older records and an older one refuses newer records instead of misreading them.
+_Avoid_: Schema version, revision
+
 ## Workflows
 
 **Workflow**:

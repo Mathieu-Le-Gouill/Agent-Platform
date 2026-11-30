@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Generic, TypeVar
+from typing import ClassVar, Generic, TypeVar
 
 from pydantic import BaseModel, Field
 
@@ -51,8 +51,12 @@ class WorkflowCheckpoint(BaseModel, Generic[StateT]):
     Captures the state at that point *and* which node runs next, so a
     resumed run knows where to continue rather than only what was last
     computed (a plain `Checkpointer[StateT]` recording only `state` couldn't
-    reconstruct control flow after a conditional edge).
+    reconstruct control flow after a conditional edge). A store backed by
+    `core/codec.py::RecordCodec` decodes it through the concrete
+    `WorkflowCheckpoint[MyState]` type and tags it with `FORMAT_VERSION`.
     """
+
+    FORMAT_VERSION: ClassVar[int] = 1
 
     next_node: str
     state: StateT

@@ -1,6 +1,7 @@
 import pytest
 
 from agent_platform.core.persistence import InMemoryCheckpointer
+from agent_platform.integrations.persistence import SQLiteCheckpointer
 from agent_platform.workflows.errors import (
     WorkflowExecutionError,
     WorkflowValidationError,
@@ -196,6 +197,30 @@ class TestCheckpointingAndResume:
 
         assert len(states) == 1
         assert states[0].count == 2
+        assert states[0].log == ("inc", "double")
+
+    @pytest.mark.asyncio
+    async def test_an_interrupted_run_resumes_from_sqlite_after_a_restart(
+        self, tmp_path
+    ):
+        db = tmp_path / "runs.db"
+        record_type = WorkflowCheckpoint[CounterState]
+        workflow = _build_linear_graph().compile()
+        async for _ in workflow.arun(
+            CounterState(),
+            checkpointer=SQLiteCheckpointer(db, record_type, namespace="runs"),
+            run_id="run-sqlite",
+        ):
+            break  # interrupted right after "increment"
+
+        restarted = SQLiteCheckpointer(db, record_type, namespace="runs")
+        saved = await restarted.load("run-sqlite")
+        states = [s async for s in workflow.resume("run-sqlite", restarted)]
+
+        assert saved == record_type(
+            next_node="double", state=CounterState(count=1, log=("inc",)), steps=1
+        )
+        assert [s.count for s in states] == [2]
         assert states[0].log == ("inc", "double")
 
     @pytest.mark.asyncio

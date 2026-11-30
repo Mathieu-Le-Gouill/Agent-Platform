@@ -2,7 +2,7 @@
 
 ## Design
 
-`integrations/` is where **external libraries meet the platform**. Each subdirectory implements one `core/interfaces` ABC by wrapping a specific external library or API. Integrations are the only layer that imports third-party packages (`openai`, `langchain-*`, `whisperx`, `chromadb`, `boto3`, …).
+`integrations/` is where **external libraries meet the platform**. Each subdirectory implements one `core/interfaces` ABC (or, for `persistence/`, the `core/persistence.py` protocol) by wrapping a specific external library or API. Integrations are the only layer that imports third-party packages (`openai`, `langchain-*`, `whisperx`, `chromadb`, `boto3`, …).
 
 Every integration is **fully self-contained**:
 - It vendors its own dependencies (declared in `pyproject.toml`)
@@ -23,10 +23,11 @@ integrations/
 │   │                       #   multiple providers (or langchain_base.py) share them
 │   └── <provider>/
 │       ├── __init__.py
-│       ├── config.py      # Provider-specific Pydantic config
+│       ├── config.py      # Provider-specific Pydantic config (none in persistence/)
 │       ├── mappers.py     # Optional: free functions converting vendor types <-> core
 │       │                   #   schemas, when the provider has more than a couple of them
 │       └── provider.py    # Concrete class implementing core/interfaces ABC
+│                           #   (persistence/: the core/persistence.py protocol)
 └── …
 ```
 
@@ -64,7 +65,7 @@ Non-secret, construction-time transport settings (`base_url`, `timeout`, `max_re
 
 ## The Provider File
 
-Every provider file contains one class that subclasses the domain's ABC from `core/interfaces/`. The ABC itself does not take credentials, a provider that needs them accepts and stores `self._credentials` (and, for network-bound providers, `self._client_options`) directly in its own `__init__`. Example:
+Every provider file contains one class that subclasses the domain's ABC from `core/interfaces/` (`persistence/` implements the `core/persistence.py` protocol instead). The ABC itself does not take credentials, a provider that needs them accepts and stores `self._credentials` (and, for network-bound providers, `self._client_options`) directly in its own `__init__`. Example:
 
 ```python
 class OpenAILLM(NativeLLMProvider[OpenAIGenerationConfig, AsyncOpenAI, OpenAI, ChatCompletion]):
@@ -147,6 +148,7 @@ DALL-E, OpenAI Whisper and Deepgram default to a 300 s timeout when none is conf
 | `dataset/` | huggingface (wraps the `datasets` library's `load_dataset`; `map`/`filter`/`batch` on the returned splits delegate straight to the underlying `datasets.Dataset`'s own methods, so its Arrow storage, disk-cached `map()` fingerprinting, and streaming/`IterableDataset` support carry through unchanged, see `huggingface/mappers.py::resolve_splits` for native vs. ratio-based train/test/eval split resolution) | `BaseDatasetProvider` |
 | `tracing/` | langfuse (`LangfuseTracer`, through the official Langfuse SDK; on when `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY` are set, a silent no-op otherwise). Unlike every other domain this one has no credentials model and is not built per call site: exactly one instance is installed process-wide via `core/observability.set_tracer()` at startup, and `core`'s `NoOpTracer` stands in when none is | `BaseTracer` |
 | `mcp/` | stdio (`StdioMCPClient`, wraps the official `mcp` SDK's `stdio_client`/`ClientSession` to talk to a server launched as a local subprocess). The odd one out among all domains above: `BaseMCPClient` owns connection lifecycle (`connect()`/`aclose()`, also usable as `async with client:`) since an MCP server is a stateful session, not a stateless per-call provider; `agents/tools/mcp/` (not `integrations/`) is where a connected client's tools become `Tool`s | `BaseMCPClient` |
+| `persistence/` | sqlite (`SQLiteCheckpointer(path, record_type, *, namespace, timeout=5.0)`, standard-library `sqlite3`, so no extra; in `_PROVIDERS` for the domain-package import, but no `PROVIDER_ALIASES`, since `build_provider` cannot supply its path and record type). Implements the `core/persistence.py::Checkpointer` protocol rather than an ABC under `core/interfaces/`, so it has no domain config and its methods are async-only (`save`/`load`/`delete`, the protocol's shape; no sync twin). One table `records (namespace, key, format_version, payload, updated_at)` with primary key `(namespace, key)`: `save` upserts, `namespace` (required, non-empty) keeps several stores in one file apart, `payload` is `core/codec.py::RecordCodec` JSON decoded through `record_type` (e.g. `ConversationRecord`, `WorkflowCheckpoint[MyState]`), `updated_at` is UTC ISO 8601. Each call opens its own connection in `asyncio.to_thread`; the first call of an instance sets WAL mode and creates the table. **File mode** (fail closed), before every connection: (1) on POSIX the database's directory is `lstat`-ed and must be owned by the current user and not writable by group or others (`mode & 0o022 == 0`, so `0o700` and `0o755` both work) and not a symlink (refused rather than resolved, since the link could be retargeted after the check; pass the resolved path); only that directory is checked, not its ancestors; otherwise `ConfigError` naming the directory; (2) a missing database file is created owner-only (`0o600`, narrowed further by the umask; `O_EXCL`/`O_NOFOLLOW`, so a symlink is never followed), including one removed after an earlier call, and SQLite gives `-wal`/`-shm` the main file's mode; (3) on POSIX the database and any existing `-wal`/`-shm`/`-journal` are `lstat`-ed and each must be a non-symlink owned by the current user with `mode & 0o077 == 0`, otherwise `ConfigError` (not retryable, naming the file); an existing file is never chmod-ed, so fix its mode yourself; (4) SQLite opens the file through a `file:...?mode=rw` URI (spaces, `?`, `#`, `%` escaped), so only step 2 ever creates the database: a file that vanished after step 3 raises a non-retryable `ProviderError` instead of being recreated with umask permissions. **Accepted debt:** on non-POSIX systems the file and directory checks are skipped; rely on OS ACLs. **Secure delete**: every connection sets `PRAGMA secure_delete=ON`, so deleted and overwritten content is zeroed in the database pages, and `delete` then runs `PRAGMA wal_checkpoint(TRUNCATE)`, which empties the `-wal` file that still held the record's earlier saves. Limits: an overwrite (`save` on an existing key) does not checkpoint, so the previous payload stays in `-wal` until the next checkpoint (SQLite's automatic one at about 1000 WAL pages, a `delete`, or the last connection closing). When another connection keeps reading past `timeout`, the checkpoint cannot finish: `delete` then raises a retryable `ProviderError` (`provider_unavailable`) saying the row is deleted but the WAL purge did not complete, and calling `delete` again is safe. A `sqlite3.Error` becomes a `ProviderError`, retryable (`provider_unavailable`) only when another connection held the lock past `timeout`, and an `OSError` creating the file a non-retryable one; a key or namespace SQLite cannot store (a lone surrogate) raises `ValidationError`; the backend never retries itself. A failed save after a successful `ConversationAgent` turn surfaces as `ConversationSaveError` (see `agents/README.md`): the turn is already in memory, so retry the save by continuing the conversation, never by resending the turn. A stored record it cannot read raises `RecordFormatError`/`UnsupportedFormatVersionError` unchanged. Single host only: the file must not be shared between hosts | `Checkpointer` (protocol) |
 
 ## How to Extend
 
@@ -174,7 +176,7 @@ Steps:
 
 ### Add a new domain
 
-1. First, create the ABC in `core/interfaces/<new_domain>/` (see `core/README.md`)
+1. First, create the ABC in `core/interfaces/<new_domain>/` (see `core/README.md`), or reuse an existing `core` protocol as `persistence/` does with `core/persistence.py::Checkpointer`
 2. Create `integrations/<new_domain>/`
 3. Add the first provider under `integrations/<new_domain>/<first_provider>/`
 

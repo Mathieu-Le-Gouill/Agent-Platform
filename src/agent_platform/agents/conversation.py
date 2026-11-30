@@ -6,17 +6,20 @@ from uuid import UUID, uuid4
 
 from agent_platform.agents.agent import Agent
 from agent_platform.agents.context import ContextStrategy, TurnCountStrategy
+from agent_platform.agents.errors import ConversationSaveError
 from agent_platform.agents.executor import AgentExecutor
 from agent_platform.agents.tools.registry import ToolRegistry
 from agent_platform.core.cost import CostEstimator
 from agent_platform.core.interfaces.llm.base import BaseLLMProvider
 from agent_platform.core.interfaces.llm.config import GenerationConfig
 from agent_platform.core.persistence import Checkpointer
+from agent_platform.core.schemas.conversation_record import ConversationRecord
 from agent_platform.core.schemas.message import (
     AssistantMessage,
     Message,
     UserMessage,
 )
+from agent_platform.core.schemas.token import TokenUsage
 from agent_platform.core.token_usage import TokenUsageAggregator
 
 _logger = logging.getLogger(__name__)
@@ -44,7 +47,7 @@ class ConversationAgent(Agent):
         max_iterations: int = 10,
         max_history_turns: int | None = None,
         context_strategy: ContextStrategy | None = None,
-        checkpointer: Checkpointer[list[Message]] | None = None,
+        checkpointer: Checkpointer[ConversationRecord] | None = None,
         conversation_id: UUID | None = None,
         token_usage_aggregator: TokenUsageAggregator | None = None,
         cost_estimator: CostEstimator | None = None,
@@ -74,6 +77,10 @@ class ConversationAgent(Agent):
         )
         self._checkpointer = checkpointer
         self._conversation_id = conversation_id
+        self._turn_lock = asyncio.Lock()
+        # The conversation's cumulative usage, the one value saved in its
+        # record, whether or not an aggregator also tracks it.
+        self._conversation_usage = TokenUsage.zero()
 
     @property
     def history(self) -> list[Message]:
@@ -97,7 +104,18 @@ class ConversationAgent(Agent):
         run them again. A tool call whose results never arrived is dropped,
         since a provider rejects a call without a result. The original error
         still propagates.
+
+        Turns on one agent run one at a time: a second `chat()` waits for the
+        first to finish, so neither overwrites the other's history.
+
+        When the turn succeeds but saving it fails, `ConversationSaveError`
+        carries the reply in `answer`; the turn is already in the history, so
+        the caller must not resend it.
         """
+        async with self._turn_lock:
+            return await self._chat_turn(user_input)
+
+    async def _chat_turn(self, user_input: str) -> str:
         self.add_user_message(user_input)
 
         working = list(self._history)
@@ -115,23 +133,37 @@ class ConversationAgent(Agent):
 
         self._history = working
         await self._truncate_history()
-
-        if self._checkpointer is not None:
-            await self._checkpointer.save(
-                str(self._conversation_id), list(self._history)
-            )
+        try:
+            await self._save_record()
+        except Exception as exc:
+            raise ConversationSaveError(
+                "The turn completed in memory but was not saved; do not resend "
+                "it, the next successful save persists it",
+                answer=result,
+            ) from exc
 
         return result
+
+    def _record_usage(self, usage: TokenUsage) -> None:
+        self._conversation_usage += usage
+        super()._record_usage(usage)
+
+    async def _save_record(self) -> None:
+        if self._checkpointer is None:
+            return
+        await self._checkpointer.save(
+            str(self._conversation_id),
+            ConversationRecord(
+                messages=list(self._history), usage=self._conversation_usage
+            ),
+        )
 
     async def _persist_after_failure(self) -> None:
         """Trim and save the history of a failed turn; a failure here is logged
         so it never replaces the error the turn failed with."""
         try:
             await self._truncate_history()
-            if self._checkpointer is not None:
-                await self._checkpointer.save(
-                    str(self._conversation_id), list(self._history)
-                )
+            await self._save_record()
         except Exception:
             _logger.exception(
                 "Could not save the history of failed conversation '%s'",
@@ -172,7 +204,7 @@ class ConversationAgent(Agent):
         cls,
         *,
         conversation_id: UUID,
-        checkpointer: Checkpointer[list[Message]],
+        checkpointer: Checkpointer[ConversationRecord],
         name: str,
         llm: BaseLLMProvider,
         tool_registry: ToolRegistry | None = None,
@@ -185,6 +217,9 @@ class ConversationAgent(Agent):
         token_usage_aggregator: TokenUsageAggregator | None = None,
         cost_estimator: CostEstimator | None = None,
     ) -> ConversationAgent:
+        """Rebuild the agent of a saved conversation: its history and, under
+        its conversation id in `token_usage_aggregator`, its cumulative usage
+        (replacing any total that key already had)."""
         agent = cls(
             name=name,
             llm=llm,
@@ -202,5 +237,8 @@ class ConversationAgent(Agent):
         )
         saved = await checkpointer.load(str(conversation_id))
         if saved is not None:
-            agent._history = list(saved)
+            agent._history = list(saved.messages)
+            agent._conversation_usage = saved.usage
+            if agent._usage_aggregator is not None:
+                agent._usage_aggregator.restore(agent._usage_key, saved.usage)
         return agent
