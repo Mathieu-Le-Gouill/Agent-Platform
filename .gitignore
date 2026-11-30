@@ -34,3 +34,7 @@ venv/
 .opencode/
 .serena/
 opencode.json
+.claude/
+
+# --- Local research artifacts ---
+research/
