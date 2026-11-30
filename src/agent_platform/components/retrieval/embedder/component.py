@@ -37,9 +37,14 @@ class Embedder(
 
         embeddings = []
         model = ""
+        input_tokens: int | None = None
         for batch in chunked(chunks, batch_size):
             response = await self._backend.aembed_document(list(batch), config)
             embeddings.extend(response.embeddings)
             model = response.model
+            if response.input_tokens is not None:
+                input_tokens = (input_tokens or 0) + response.input_tokens
 
-        return EmbeddingResponse(embeddings=embeddings, model=model)
+        return EmbeddingResponse(
+            embeddings=embeddings, model=model, input_tokens=input_tokens
+        )

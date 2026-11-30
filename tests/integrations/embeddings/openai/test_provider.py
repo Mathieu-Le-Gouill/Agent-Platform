@@ -19,9 +19,18 @@ def _creds(key: str = "sk-test") -> OpenAICredentials:
     return OpenAICredentials(api_key=SecretStr(key))
 
 
-def _embeddings_response(vectors: list[list[float]]) -> SimpleNamespace:
+def _embeddings_response(
+    vectors: list[list[float]], prompt_tokens: int | None = 7
+) -> SimpleNamespace:
     return SimpleNamespace(
-        data=[SimpleNamespace(embedding=v, index=i) for i, v in enumerate(vectors)]
+        data=[SimpleNamespace(embedding=v, index=i) for i, v in enumerate(vectors)],
+        usage=(
+            None
+            if prompt_tokens is None
+            else SimpleNamespace(
+                prompt_tokens=prompt_tokens, total_tokens=prompt_tokens
+            )
+        ),
     )
 
 
@@ -110,8 +119,22 @@ class TestOpenAIEmbedDocument:
         assert len(response) == 2
         assert response.embeddings[0].id == uid1
         assert response.embeddings[0].to_list() == [0.1, 0.2]
+        assert response.input_tokens == 7
         _, kwargs = mock_client.embeddings.create.call_args
         assert kwargs["input"] == ["hello", "world"]
+
+    def test_a_compatible_server_without_usage_reports_none(self, mocker):
+        mock_openai = mocker.patch(
+            "agent_platform.integrations.embeddings.openai.provider.OpenAI"
+        )
+        mock_openai.return_value.embeddings.create.return_value = _embeddings_response(
+            [[0.1]], prompt_tokens=None
+        )
+
+        provider = OpenAIEmbeddingProvider(_creds())
+        response = provider.embed_query("hi", config=OpenAIEmbeddingConfig())
+
+        assert response.input_tokens is None
 
     def test_empty_list(self, mocker):
         mock_openai = mocker.patch(
@@ -142,6 +165,7 @@ class TestOpenAIEmbedDocument:
 
         assert len(response) == 1
         assert response.embeddings[0].to_list() == [0.5, 0.6]
+        assert response.input_tokens == 7
 
     async def test_async_translates_permanent_failure(self, mocker, no_retry_sleep):
         mock_openai = mocker.patch(

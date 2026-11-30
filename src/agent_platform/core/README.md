@@ -60,7 +60,7 @@ core/
     ├── message.py
     ├── conversation.py
     ├── conversation_record.py  # ConversationRecord: what a ConversationAgent persists (messages + cumulative Usage), format 2
-    ├── usage.py      # Usage: tokens, requests and tool calls of one usage scope
+    ├── usage.py      # Usage: tokens, requests, tool calls and embedding tokens of one usage scope
     ├── mcp.py        # MCPToolSpec: one MCP server tool's name/description/raw JSON Schema
     ├── bounding_box.py
     ├── dimensions.py
@@ -228,7 +228,7 @@ It uses the standard library's `json` and `base64` beside pydantic, and does no 
 
 ### `usage.py`: Usage Scopes and Limits
 
-A `UsageTally` is a running `Usage` (billed `TokenUsage`, model responses `requests`, `tool_calls`) with optional `UsageLimits`, named after Pydantic AI's: `request_limit`, `tool_calls_limit`, `input_tokens_limit`, `output_tokens_limit`, `total_tokens_limit` and `per_request_input_tokens_limit`. Every limit is `None` (off) by default. A tally counts while it is bound to the current context (`track_usage`). One is bound per scope:
+A `UsageTally` is a running `Usage` (billed `TokenUsage`, model responses `requests`, `tool_calls`, `embedding_tokens`) with optional `UsageLimits`, named after Pydantic AI's: `request_limit`, `tool_calls_limit`, `input_tokens_limit`, `output_tokens_limit`, `total_tokens_limit` and `per_request_input_tokens_limit`. Every limit is `None` (off) by default. A tally counts while it is bound to the current context (`track_usage`). One is bound per scope:
 
 - **run**: `AgentExecutor(usage_limits=...)`, one per `run*` call;
 - **conversation**: `ConversationAgent(conversation_usage_limits=...)`, bound for each whole turn and saved in the `ConversationRecord` (format 2), so the limit spans the conversation's lifetime, restarts included;
@@ -236,7 +236,7 @@ A `UsageTally` is a running `Usage` (billed `TokenUsage`, model responses `reque
 
 Because the binding is a context variable, every model call made inside counts, at any depth: an agent, a component inside a tool, a summarizer, an eval judge. Bind only around code that does not `yield` (see `track_usage`).
 
-LLM providers report through two functions. `check_before_request()` runs before each call and refuses the call that would pass `request_limit` or a token count already at its limit. `record_llm_usage(usage, response=...)` runs after each response: it adds the response to every bound tally, then raises when a token limit is passed. `NativeLLMProvider` calls both. Its retries inside one call count as one request, and a stream raises only after its last chunk has reached the caller. A host-written `BaseLLMProvider` must call them too, or its calls go uncounted. `charge_tool_calls(n)` (in `Agent.act`/`act_stream`) refuses a batch of calls that would pass `tool_calls_limit`, running none of them.
+LLM providers report through two functions. `check_before_request()` runs before each call and refuses the call that would pass `request_limit` or a token count already at its limit. `record_llm_usage(usage, response=...)` runs after each response: it adds the response to every bound tally, then raises when a token limit is passed. `NativeLLMProvider` calls both. Its retries inside one call count as one request, and a stream raises only after its last chunk has reached the caller. A host-written `BaseLLMProvider` must call them too, or its calls go uncounted. Embedding calls report through `record_embedding_usage(input_tokens)`, which `NativeEmbeddingProvider` calls after each vendor response: it adds `Usage.embedding_tokens` and checks nothing, since no limit counts them on their own (`tokens` and `requests` stay model-only). A vendor that reports no count (`EmbeddingResponse.input_tokens is None`: Google's Gemini API, Hugging Face) adds nothing. `charge_tool_calls(n)` (in `Agent.act`/`act_stream`) refuses a batch of calls that would pass `tool_calls_limit`, running none of them.
 
 `UsageLimitExceeded` (`code="usage_limit_exceeded"`, not retryable) carries `scope`, `limit_name`, `limit` and `usage`, plus `last_response`/`last_message` when a billed response crossed the limit. It is the one error every layer re-raises unchanged: the agent loop, the tool registry, `safe_call`/`safe_stream` and `FallbackLLMProvider` never wrap it or fall through it. So a host catches one type wherever the limit was hit.
 

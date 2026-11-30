@@ -25,11 +25,23 @@ class TestConversationRecord:
                 tokens=TokenUsage(input_tokens=10, output_tokens=5, reasoning_tokens=2),
                 requests=2,
                 tool_calls=1,
+                embedding_tokens=40,
             ),
         )
 
         assert codec.decode(codec.encode(record)) == record
         assert codec.format_version == ConversationRecord.FORMAT_VERSION == 2
+
+    def test_a_format_2_record_saved_before_embedding_tokens_loads_zero(self):
+        codec = RecordCodec(ConversationRecord)
+        stored = json.dumps(
+            {
+                "format_version": 2,
+                "payload": {"messages": [], "usage": {"requests": 3, "tool_calls": 1}},
+            }
+        )
+
+        assert codec.decode(stored).usage == Usage(requests=3, tool_calls=1)
 
     def test_a_format_1_record_loads_its_tokens_into_usage(self):
         codec = RecordCodec(ConversationRecord)

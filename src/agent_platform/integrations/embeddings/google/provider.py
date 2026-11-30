@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
-
 from google import genai
 from google.genai import types
 
 from agent_platform.core.credentials import resolve_credentials
 from agent_platform.core.errors import ProviderError, require_secret
 from agent_platform.integrations.credentials import GoogleCredentials
-from agent_platform.integrations.embeddings._base import NativeEmbeddingProvider
+from agent_platform.integrations.embeddings._base import (
+    EmbedResult,
+    NativeEmbeddingProvider,
+)
 from agent_platform.integrations.embeddings.google.config import GoogleEmbeddingConfig
 
 
@@ -36,24 +37,28 @@ class GoogleEmbeddingProvider(NativeEmbeddingProvider[GoogleEmbeddingConfig]):
             raise ProviderError("Google returned no embedding vector")
         return embedding.values
 
+    def _result(self, response: types.EmbedContentResponse) -> EmbedResult:
+        # The Gemini API reports no token count for embeddings.
+        return EmbedResult([self._vector(e) for e in (response.embeddings or [])])
+
     def _embed_sync(
         self, texts: list[str], config: GoogleEmbeddingConfig
-    ) -> Sequence[list[float]]:
+    ) -> EmbedResult:
         client = self._client()
         response = client.models.embed_content(
             model=config.model,
             contents=texts,  # type: ignore[arg-type]
             config=self._config(config),
         )
-        return [self._vector(e) for e in (response.embeddings or [])]
+        return self._result(response)
 
     async def _embed_async(
         self, texts: list[str], config: GoogleEmbeddingConfig
-    ) -> Sequence[list[float]]:
+    ) -> EmbedResult:
         client = self._client()
         response = await client.aio.models.embed_content(
             model=config.model,
             contents=texts,  # type: ignore[arg-type]
             config=self._config(config),
         )
-        return [self._vector(e) for e in (response.embeddings or [])]
+        return self._result(response)

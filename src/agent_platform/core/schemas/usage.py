@@ -6,17 +6,24 @@ from agent_platform.core.schemas.token import TokenUsage
 
 
 class Usage(BaseModel, frozen=True):
-    """What a usage scope consumed: billed tokens, model responses and tool calls."""
+    """What a usage scope consumed: billed tokens, model responses and tool calls.
+
+    `tokens` and `requests` count model (LLM) calls only; `embedding_tokens`
+    counts the input tokens billed by embedding calls, kept apart so the token
+    and request limits keep meaning what they say.
+    """
 
     tokens: TokenUsage = Field(default_factory=TokenUsage)
     requests: int = 0
     tool_calls: int = 0
+    embedding_tokens: int = 0
 
     def __add__(self, other: Usage) -> Usage:
         return Usage(
             tokens=self.tokens + other.tokens,
             requests=self.requests + other.requests,
             tool_calls=self.tool_calls + other.tool_calls,
+            embedding_tokens=self.embedding_tokens + other.embedding_tokens,
         )
 
     def __sub__(self, other: Usage) -> Usage:
@@ -25,4 +32,5 @@ class Usage(BaseModel, frozen=True):
             tokens=self.tokens - other.tokens,
             requests=self.requests - other.requests,
             tool_calls=self.tool_calls - other.tool_calls,
+            embedding_tokens=self.embedding_tokens - other.embedding_tokens,
         )

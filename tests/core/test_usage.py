@@ -13,6 +13,7 @@ from agent_platform.core.usage import (
     charge_tool_calls,
     check_before_request,
     check_tool_calls,
+    record_embedding_usage,
     record_llm_usage,
     track_usage,
     usage_budget,
@@ -26,11 +27,35 @@ def _tokens(input_tokens: int = 10, output_tokens: int = 5) -> TokenUsage:
 
 class TestUsage:
     def test_add_and_sub(self):
-        a = Usage(tokens=_tokens(10, 5), requests=1, tool_calls=2)
-        b = Usage(tokens=_tokens(3, 1), requests=2, tool_calls=1)
+        a = Usage(tokens=_tokens(10, 5), requests=1, tool_calls=2, embedding_tokens=7)
+        b = Usage(tokens=_tokens(3, 1), requests=2, tool_calls=1, embedding_tokens=4)
 
-        assert a + b == Usage(tokens=_tokens(13, 6), requests=3, tool_calls=3)
+        assert a + b == Usage(
+            tokens=_tokens(13, 6), requests=3, tool_calls=3, embedding_tokens=11
+        )
         assert (a + b) - a == b
+
+    def test_a_payload_without_embedding_tokens_loads_with_zero(self):
+        assert Usage.model_validate({"requests": 2}).embedding_tokens == 0
+
+
+class TestEmbeddingUsage:
+    def test_adds_to_every_bound_tally_without_counting_a_request(self):
+        with usage_budget() as outer, usage_budget() as inner:
+            record_embedding_usage(12)
+        assert outer.usage == inner.usage == Usage(embedding_tokens=12)
+
+    @pytest.mark.parametrize("input_tokens", [None, 0])
+    def test_an_unreported_count_adds_nothing(self, input_tokens):
+        with usage_budget() as tally:
+            record_embedding_usage(input_tokens)
+        assert tally.usage == Usage()
+
+    def test_no_model_limit_counts_embedding_tokens(self):
+        limits = UsageLimits(request_limit=0, total_tokens_limit=0)
+        with usage_budget(limits) as tally:
+            record_embedding_usage(1_000)
+        assert tally.usage.embedding_tokens == 1_000
 
 
 class TestUsageLimits:
@@ -51,6 +76,7 @@ class TestWithoutTallies:
     def test_checks_and_records_are_no_ops(self):
         check_before_request()
         record_llm_usage(_tokens())
+        record_embedding_usage(5)
         charge_tool_calls(5)
         assert active_tallies() == ()
 

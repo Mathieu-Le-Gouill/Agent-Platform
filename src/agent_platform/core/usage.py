@@ -10,7 +10,8 @@ conversation, and any number of host budgets.
 LLM providers report each call through `check_before_request` and
 `record_llm_usage`; `NativeLLMProvider` does it for every built-in provider,
 and a host-written `BaseLLMProvider` must call them itself or its calls go
-uncounted. The limits are a soft cap: the response that crosses a token limit
+uncounted. Embedding providers report through `record_embedding_usage`, which
+`NativeEmbeddingProvider` calls. The limits are a soft cap: the response that crosses a token limit
 has already been billed, and concurrent calls under one tally all pass the
 check before any of them is recorded.
 """
@@ -41,6 +42,7 @@ __all__ = [
     "charge_tool_calls",
     "check_before_request",
     "check_tool_calls",
+    "record_embedding_usage",
     "record_llm_usage",
     "track_usage",
     "usage_budget",
@@ -294,6 +296,18 @@ def record_llm_usage(usage: TokenUsage, *, response: LLMResponse | None = None) 
     for error in reversed(errors):
         if error is not None:
             raise error
+
+
+def record_embedding_usage(input_tokens: int | None) -> None:
+    """Add one embedding call's billed tokens to every bound tally.
+
+    `None` means the vendor reported no count; it adds nothing. No limit counts
+    embedding tokens on their own, so nothing is checked.
+    """
+    if not input_tokens:
+        return
+    for tally in _active.get():
+        tally.add(Usage(embedding_tokens=input_tokens))
 
 
 def check_tool_calls(count: int) -> None:
