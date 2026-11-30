@@ -114,7 +114,7 @@ _Avoid_: Request id, dedup key
 What a Conversation keeps after a failed turn: the completed Tool Calls and their results, without the unanswered request.
 
 **Conversation Record**:
-What a Conversation saves after each turn, failed ones included: its history and its cumulative token usage, from which a restarted process resumes it.
+What a Conversation saves after each turn, failed ones included: its history and its cumulative Usage, from which a restarted process resumes it.
 _Avoid_: Session, snapshot, Checkpoint (reserved for Workflow Runs)
 
 **Format Version**:

@@ -59,7 +59,8 @@ core/
     ├── cluster.py
     ├── message.py
     ├── conversation.py
-    ├── conversation_record.py  # ConversationRecord: what a ConversationAgent persists (messages + cumulative usage)
+    ├── conversation_record.py  # ConversationRecord: what a ConversationAgent persists (messages + cumulative Usage), format 2
+    ├── usage.py      # Usage: tokens, requests and tool calls of one usage scope
     ├── mcp.py        # MCPToolSpec: one MCP server tool's name/description/raw JSON Schema
     ├── bounding_box.py
     ├── dimensions.py
@@ -230,6 +231,7 @@ It uses the standard library's `json` and `base64` beside pydantic, and does no 
 A `UsageTally` is a running `Usage` (billed `TokenUsage`, model responses `requests`, `tool_calls`) with optional `UsageLimits`, named after Pydantic AI's: `request_limit`, `tool_calls_limit`, `input_tokens_limit`, `output_tokens_limit`, `total_tokens_limit` and `per_request_input_tokens_limit`. Every limit is `None` (off) by default. A tally counts while it is bound to the current context (`track_usage`). One is bound per scope:
 
 - **run**: `AgentExecutor(usage_limits=...)`, one per `run*` call;
+- **conversation**: `ConversationAgent(conversation_usage_limits=...)`, bound for each whole turn and saved in the `ConversationRecord` (format 2), so the limit spans the conversation's lifetime, restarts included;
 - **budget**: `with usage_budget(limits) as tally:` in host code. Budgets nest, and with no limits a budget only measures (`tally.usage`).
 
 Because the binding is a context variable, every model call made inside counts, at any depth: an agent, a component inside a tool, a summarizer, an eval judge. Bind only around code that does not `yield` (see `track_usage`).

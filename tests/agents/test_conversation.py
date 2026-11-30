@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 from pydantic import BaseModel
 
-from agent_platform.agents.context import TurnCountStrategy
+from agent_platform.agents.context import SummarizingStrategy, TurnCountStrategy
 from agent_platform.agents.conversation import ConversationAgent
 from agent_platform.agents.errors import (
     AgentMaxIterations,
@@ -22,9 +22,19 @@ from agent_platform.core.schemas.message import (
     UserMessage,
 )
 from agent_platform.core.schemas.token import TokenUsage
+from agent_platform.core.schemas.usage import Usage
 from agent_platform.core.token_usage import TokenUsageAggregator
+from agent_platform.core.usage import UsageLimitExceeded, UsageLimits
 from agent_platform.integrations.persistence import SQLiteCheckpointer
 from tests.helpers import make_fake_llm_response
+from tests.helpers.usage import ScriptedLLM, usage_response
+
+
+def _usage(input_tokens: int, output_tokens: int, *, requests: int) -> Usage:
+    return Usage(
+        tokens=TokenUsage(input_tokens=input_tokens, output_tokens=output_tokens),
+        requests=requests,
+    )
 
 
 class _EchoTool(Tool):
@@ -384,25 +394,25 @@ async def test_transcribe_search_summarize_integration():
 
 class TestConversationCheckpointing:
     @pytest.mark.asyncio
-    async def test_chat_saves_history_when_checkpointer_set(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
+    async def test_chat_saves_history_when_checkpointer_set(self):
+        llm = ScriptedLLM([usage_response("Hi back")])
         checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
-        agent = ConversationAgent(name="conv", llm=mock_llm, checkpointer=checkpointer)
+        agent = ConversationAgent(name="conv", llm=llm, checkpointer=checkpointer)
 
         await agent.chat("Hi")
 
         saved = await checkpointer.load(str(agent.conversation_id))
         assert saved is not None
         assert len(saved.messages) == 2
-        assert saved.usage == TokenUsage(input_tokens=10, output_tokens=5)
+        assert saved.usage == _usage(10, 5, requests=1)
 
     @pytest.mark.asyncio
-    async def test_saved_record_carries_the_cumulative_usage(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
+    async def test_saved_record_carries_the_cumulative_usage(self):
+        llm = ScriptedLLM([usage_response("Hi back"), usage_response("Again")])
         checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
         agent = ConversationAgent(
             name="conv",
-            llm=mock_llm,
+            llm=llm,
             checkpointer=checkpointer,
             token_usage_aggregator=TokenUsageAggregator(),
         )
@@ -412,7 +422,8 @@ class TestConversationCheckpointing:
 
         saved = await checkpointer.load(str(agent.conversation_id))
         assert saved is not None
-        assert saved.usage == TokenUsage(input_tokens=20, output_tokens=10)
+        assert saved.usage == _usage(20, 10, requests=2)
+        assert saved.usage == agent.usage
         assert saved.messages == agent.history
 
     @pytest.mark.asyncio
@@ -457,10 +468,10 @@ class TestConversationCheckpointing:
         assert resumed.history == []
 
     @pytest.mark.asyncio
-    async def test_resume_restores_the_usage_into_the_aggregator(self, mock_llm):
+    async def test_resume_restores_the_usage_into_the_aggregator(self):
         cid = uuid4()
         checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
-        saved_usage = TokenUsage(input_tokens=100, output_tokens=50)
+        saved_usage = _usage(100, 50, requests=4)
         await checkpointer.save(
             str(cid),
             ConversationRecord(messages=[UserMessage(content="Hi")], usage=saved_usage),
@@ -472,58 +483,61 @@ class TestConversationCheckpointing:
             conversation_id=cid,
             checkpointer=checkpointer,
             name="conv",
-            llm=mock_llm,
+            llm=ScriptedLLM([usage_response("Hello")]),
             token_usage_aggregator=aggregator,
         )
 
-        assert resumed.token_usage == saved_usage
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hello")
+        assert resumed.token_usage == saved_usage.tokens
+        assert resumed.usage == saved_usage
         await resumed.chat("Again")
         saved = await checkpointer.load(str(cid))
         assert saved is not None
-        assert saved.usage == TokenUsage(input_tokens=110, output_tokens=55)
+        assert saved.usage == _usage(110, 55, requests=5)
 
     @pytest.mark.asyncio
-    async def test_resume_without_aggregator_grows_the_saved_usage(self, mock_llm):
+    async def test_resume_without_aggregator_grows_the_saved_usage(self):
         cid = uuid4()
         checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
-        saved_usage = TokenUsage(input_tokens=100, output_tokens=50)
-        await checkpointer.save(str(cid), ConversationRecord(usage=saved_usage))
-        resumed = await ConversationAgent.resume(
-            conversation_id=cid, checkpointer=checkpointer, name="conv", llm=mock_llm
+        await checkpointer.save(
+            str(cid), ConversationRecord(usage=_usage(100, 50, requests=4))
         )
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hello")
+        resumed = await ConversationAgent.resume(
+            conversation_id=cid,
+            checkpointer=checkpointer,
+            name="conv",
+            llm=ScriptedLLM([usage_response("Hello")]),
+        )
 
         await resumed.chat("Hi")
 
         saved = await checkpointer.load(str(cid))
         assert saved is not None
-        assert saved.usage == TokenUsage(input_tokens=110, output_tokens=55)
+        assert saved.usage == _usage(110, 55, requests=5)
         assert len(saved.messages) == 2
 
     @pytest.mark.asyncio
-    async def test_saved_usage_is_cumulative_without_an_aggregator(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hello")
+    async def test_saved_usage_is_cumulative_without_an_aggregator(self):
+        llm = ScriptedLLM([usage_response("Hello"), usage_response("Hello")])
         checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
-        agent = ConversationAgent(name="conv", llm=mock_llm, checkpointer=checkpointer)
+        agent = ConversationAgent(name="conv", llm=llm, checkpointer=checkpointer)
 
         await agent.chat("Hi")
         await agent.chat("Again")
 
         saved = await checkpointer.load(str(agent.conversation_id))
         assert saved is not None
-        assert saved.usage == TokenUsage(input_tokens=20, output_tokens=10)
+        assert saved.usage == _usage(20, 10, requests=2)
         assert agent.token_usage == TokenUsage.zero()
 
     @pytest.mark.asyncio
     async def test_resume_after_a_restart_with_sqlite_matches_history_and_usage(
-        self, mock_llm, tmp_path
+        self, tmp_path
     ):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
+        llm = ScriptedLLM([usage_response("Hi back")])
         db = tmp_path / "conversations.db"
         original = ConversationAgent(
             name="conv",
-            llm=mock_llm,
+            llm=llm,
             checkpointer=SQLiteCheckpointer(db, ConversationRecord, namespace="c"),
             token_usage_aggregator=TokenUsageAggregator(),
         )
@@ -533,13 +547,14 @@ class TestConversationCheckpointing:
             conversation_id=original.conversation_id,
             checkpointer=SQLiteCheckpointer(db, ConversationRecord, namespace="c"),
             name="conv",
-            llm=mock_llm,
+            llm=llm,
             token_usage_aggregator=TokenUsageAggregator(),
         )
 
         assert resumed.history == original.history
         assert resumed.token_usage == original.token_usage
         assert resumed.token_usage == TokenUsage(input_tokens=10, output_tokens=5)
+        assert resumed.usage == original.usage == _usage(10, 5, requests=1)
 
 
 class _FailingOnceCheckpointer(InMemoryCheckpointer[ConversationRecord]):
@@ -552,6 +567,135 @@ class _FailingOnceCheckpointer(InMemoryCheckpointer[ConversationRecord]):
             self.fail_next = False
             raise ProviderError("database is locked", retryable=True)
         await super().save(key, state)
+
+
+class TestConversationUsageLimits:
+    async def test_the_conversation_limit_spans_turns(self):
+        llm = ScriptedLLM([usage_response("one"), usage_response("two")])
+        checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
+        agent = ConversationAgent(
+            name="conv",
+            llm=llm,
+            checkpointer=checkpointer,
+            conversation_usage_limits=UsageLimits(request_limit=1),
+        )
+
+        assert await agent.chat("Hi") == "one"
+        with pytest.raises(UsageLimitExceeded) as caught:
+            await agent.chat("Again")
+
+        assert caught.value.scope == "conversation"
+        assert llm.vendor_calls == 1
+        saved = await checkpointer.load(str(agent.conversation_id))
+        assert saved is not None
+        assert saved.usage.requests == 1
+
+    async def test_the_conversation_limit_counts_the_saved_usage_after_resume(self):
+        cid = uuid4()
+        checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
+        await checkpointer.save(
+            str(cid), ConversationRecord(usage=_usage(5, 5, requests=1))
+        )
+        llm = ScriptedLLM([usage_response("never")])
+        resumed = await ConversationAgent.resume(
+            conversation_id=cid,
+            checkpointer=checkpointer,
+            name="conv",
+            llm=llm,
+            conversation_usage_limits=UsageLimits(request_limit=1),
+        )
+
+        with pytest.raises(UsageLimitExceeded):
+            await resumed.chat("Hi")
+
+        assert llm.vendor_calls == 0
+
+    async def test_each_turn_gets_its_own_run_limit(self):
+        llm = ScriptedLLM([usage_response("one"), usage_response("two")])
+        agent = ConversationAgent(
+            name="conv", llm=llm, usage_limits=UsageLimits(request_limit=1)
+        )
+
+        assert await agent.chat("Hi") == "one"
+        assert await agent.chat("Again") == "two"
+
+    async def test_a_crossing_answer_is_kept_and_a_refused_summary_still_saves(self):
+        main = ScriptedLLM(
+            [usage_response("paid answer", input_tokens=10, output_tokens=5)]
+        )
+        summarizer = ScriptedLLM([usage_response("summary")])
+        checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
+        agent = ConversationAgent(
+            name="conv",
+            llm=main,
+            checkpointer=checkpointer,
+            context_strategy=SummarizingStrategy(summarizer, max_turns=1),
+            conversation_usage_limits=UsageLimits(total_tokens_limit=10),
+        )
+        agent.add_user_message("an earlier turn")
+
+        with pytest.raises(UsageLimitExceeded):
+            await agent.chat("Hi")
+
+        assert summarizer.vendor_calls == 0
+        assert [m.text for m in agent.history] == [
+            "an earlier turn",
+            "Hi",
+            "paid answer",
+        ]
+        saved = await checkpointer.load(str(agent.conversation_id))
+        assert saved is not None
+        assert saved.messages == agent.history
+        assert saved.usage == _usage(10, 5, requests=1)
+
+    async def test_a_summary_refused_after_an_answered_turn_keeps_the_answer(self):
+        main = ScriptedLLM([usage_response("answer")])
+        summarizer = ScriptedLLM([usage_response("summary")])
+        checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
+        agent = ConversationAgent(
+            name="conv",
+            llm=main,
+            checkpointer=checkpointer,
+            context_strategy=SummarizingStrategy(summarizer, max_turns=1),
+            conversation_usage_limits=UsageLimits(request_limit=1),
+        )
+        agent.add_user_message("an earlier turn")
+
+        assert await agent.chat("Hi") == "answer"
+
+        assert summarizer.vendor_calls == 0
+        saved = await checkpointer.load(str(agent.conversation_id))
+        assert saved is not None
+        assert len(saved.messages) == 3
+
+    async def test_a_summary_counts_toward_the_conversation(self):
+        main = ScriptedLLM([usage_response("answer")])
+        summarizer = ScriptedLLM([usage_response("summary", input_tokens=30)])
+        agent = ConversationAgent(
+            name="conv",
+            llm=main,
+            context_strategy=SummarizingStrategy(summarizer, max_turns=1),
+        )
+        agent.add_user_message("an earlier turn")
+
+        await agent.chat("Hi")
+
+        assert agent.usage == _usage(40, 10, requests=2)
+
+    def test_a_fork_keeps_the_limits(self):
+        limits = UsageLimits(request_limit=3)
+        agent = ConversationAgent(
+            name="conv",
+            llm=ScriptedLLM([]),
+            usage_limits=limits,
+            conversation_usage_limits=limits,
+        )
+
+        fork = agent.with_conversation(uuid4())
+
+        assert fork._executor.usage_limits == limits
+        assert fork._usage.limits == limits
+        assert fork.usage == Usage()
 
 
 class TestConversationSaveFailure:
@@ -776,22 +920,12 @@ def _roles(messages) -> list[str]:
 
 class TestConversationFailedTurn:
     @pytest.mark.asyncio
-    async def test_an_llm_error_keeps_the_completed_tool_round(
-        self, mock_llm, registry
-    ):
-        responses = [_tool_call_response(), RuntimeError("boom")]
-
-        async def gen(**kwargs):
-            response = responses.pop(0)
-            if isinstance(response, Exception):
-                raise response
-            return response
-
-        mock_llm.agenerate.side_effect = gen
+    async def test_an_llm_error_keeps_the_completed_tool_round(self, registry):
+        llm = ScriptedLLM([_tool_call_response(), RuntimeError("boom")])
         checkpointer = InMemoryCheckpointer()
         agent = ConversationAgent(
             name="conv",
-            llm=mock_llm,
+            llm=llm,
             tool_registry=registry,
             checkpointer=checkpointer,
             token_usage_aggregator=TokenUsageAggregator(),
@@ -804,14 +938,14 @@ class TestConversationFailedTurn:
         assert _roles(agent.history) == expected
         saved = await checkpointer.load(str(agent.conversation_id))
         assert _roles(saved.messages) == expected
-        assert saved.usage == TokenUsage(input_tokens=10, output_tokens=5)
+        assert saved.usage == _usage(10, 5, requests=1).model_copy(
+            update={"tool_calls": 1}
+        )
 
-        mock_llm.agenerate.side_effect = None
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="fine")
+        llm.script(usage_response("fine"))
         await agent.chat("Again")
 
-        sent = mock_llm.agenerate.call_args.kwargs["prompt"].messages
-        assert _roles(sent) == ["user", "assistant", "tool", "user"]
+        assert _roles(llm.prompts[-1].messages) == ["user", "assistant", "tool", "user"]
 
     @pytest.mark.asyncio
     async def test_max_iterations_keeps_the_tool_rounds(self, mock_llm, registry):

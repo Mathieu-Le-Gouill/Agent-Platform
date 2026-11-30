@@ -58,7 +58,8 @@ All models are `pydantic.BaseModel`. Frozen where appropriate.
 | `chunk.py` | `Chunk` hierarchy, `TextChunk`, `AudioChunk`, `VideoChunk` |
 | `message.py` | Chat messages, `SystemMessage`, `UserMessage`, `AssistantMessage`, `ToolMessage`, `ToolCall`, `ToolResult`, `Prompt` |
 | `conversation.py` | `Utterance` (speaker, text, timestamps, confidence), `Transcript` |
-| `conversation_record.py` | `ConversationRecord`: the messages and cumulative `TokenUsage` a `ConversationAgent` persists, with its format version |
+| `conversation_record.py` | `ConversationRecord`: the messages and cumulative `Usage` a `ConversationAgent` persists, with its format version (2; format 1 stored only a `TokenUsage` and is upgraded on load) |
+| `usage.py` | `Usage`: billed `TokenUsage`, model responses and tool calls of one usage scope (see `core/usage.py`) |
 | `embedding.py` | `Embedding` with vector, norm, dimension helpers |
 | `score.py` | `Score` with kind, bounds, normalization |
 | `token.py` | `TokenUsage` with addition, total |

@@ -51,24 +51,34 @@ class ScriptedLLM(NativeLLMProvider[GenerationConfig, object, object, LLMRespons
     _provider_name = "scripted"
     _config_cls = GenerationConfig
 
-    def __init__(self, responses: Sequence[LLMResponse]) -> None:
+    def __init__(self, responses: Sequence[LLMResponse | Exception]) -> None:
         self._credentials = Credentials()
         self._client_options = ClientOptions(max_retries=0)
         self._responses = list(responses)
         self.vendor_calls = 0
+        self.prompts: list = []
         self._bind("scripted-model", None)
+
+    def script(self, *responses: LLMResponse | Exception) -> None:
+        """Queue more answers."""
+        self._responses.extend(responses)
 
     def _next(self) -> LLMResponse:
         self.vendor_calls += 1
-        return self._responses.pop(0)
+        response = self._responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
 
     def _async_client(self, config: GenerationConfig) -> object:
         return object()
 
     def _invoke_sync(self, client, prompt, config, tools) -> LLMResponse:
+        self.prompts.append(prompt)
         return self._next()
 
     async def _invoke_async(self, client, prompt, config, tools) -> LLMResponse:
+        self.prompts.append(prompt)
         return self._next()
 
     def _from_native(self, response: LLMResponse, model: str) -> LLMResponse:
@@ -79,6 +89,7 @@ class ScriptedLLM(NativeLLMProvider[GenerationConfig, object, object, LLMRespons
     ) -> AsyncIterator[StreamChunk]:
         resolved = self._resolve(config)
         with self._observe(resolved) as call:
+            self.prompts.append(prompt)
             response = self._next()
             assert response.message is not None
             if response.message.content:
