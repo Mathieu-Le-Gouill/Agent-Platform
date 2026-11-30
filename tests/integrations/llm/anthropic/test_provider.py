@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 import anthropic
 import httpx
 import pytest
+from anthropic.types import MessageDeltaUsage, OutputTokensDetails, Usage
 from pydantic import BaseModel, Field, SecretStr
 
 from agent_platform.agents.tools.base import Tool
@@ -41,6 +42,9 @@ from agent_platform.integrations.llm.anthropic.mappers import (
 )
 from agent_platform.integrations.llm.anthropic.mappers import (
     to_native_params as _to_native_params,
+)
+from agent_platform.integrations.llm.anthropic.mappers import (
+    usage_from_native as _usage_from_native,
 )
 from agent_platform.integrations.llm.anthropic.provider import AnthropicLLM
 
@@ -510,6 +514,43 @@ class TestFromNative:
         result = _from_native_response(response, model="claude-3")
         assert result.message.content == "Let me check."
         assert len(result.message.tool_calls) == 1
+
+
+class TestUsageFromNative:
+    def test_cache_reads_and_writes_count_as_input(self):
+        usage = Usage(
+            input_tokens=10,
+            output_tokens=50,
+            cache_read_input_tokens=300,
+            cache_creation_input_tokens=40,
+            output_tokens_details=OutputTokensDetails(thinking_tokens=20),
+        )
+
+        assert _usage_from_native(usage) == TokenUsage(
+            input_tokens=350,
+            output_tokens=50,
+            reasoning_tokens=20,
+            cache_read_tokens=300,
+            cache_write_tokens=40,
+        )
+
+    def test_a_delta_keeps_the_fields_it_leaves_unset(self):
+        start = _usage_from_native(
+            Usage(
+                input_tokens=10,
+                output_tokens=1,
+                cache_read_input_tokens=300,
+                cache_creation_input_tokens=40,
+            )
+        )
+        delta = MessageDeltaUsage(output_tokens=25)
+
+        assert _usage_from_native(delta, start) == TokenUsage(
+            input_tokens=350,
+            output_tokens=25,
+            cache_read_tokens=300,
+            cache_write_tokens=40,
+        )
 
 
 class TestAnthropicLLMConstruction:

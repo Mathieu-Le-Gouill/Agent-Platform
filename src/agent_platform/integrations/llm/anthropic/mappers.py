@@ -41,6 +41,7 @@ __all__ = [
     "from_native_response",
     "to_native_messages",
     "to_native_params",
+    "usage_from_native",
 ]
 
 logger = logging.getLogger(__name__)
@@ -314,6 +315,37 @@ def to_native_params(
     return params
 
 
+def usage_from_native(usage: Any, previous: TokenUsage | None = None) -> TokenUsage:
+    """Read an Anthropic `Usage`, or a stream's `MessageDeltaUsage` on top of `previous`.
+
+    The API's `input_tokens` counts only the tokens after the last cache
+    breakpoint; cache reads and writes are billed input too, so they are
+    added. A stream delta carries cumulative counts and leaves a field `None`
+    when it did not change, so a `None` keeps the value from `previous`.
+    """
+    prev = previous or TokenUsage()
+
+    def read(name: str, fallback: int) -> int:
+        value = getattr(usage, name, None)
+        return fallback if value is None else value
+
+    cache_read = read("cache_read_input_tokens", prev.cache_read_tokens)
+    cache_write = read("cache_creation_input_tokens", prev.cache_write_tokens)
+    uncached = read(
+        "input_tokens",
+        prev.input_tokens - prev.cache_read_tokens - prev.cache_write_tokens,
+    )
+    details = getattr(usage, "output_tokens_details", None)
+    thinking = getattr(details, "thinking_tokens", None)
+    return TokenUsage(
+        input_tokens=uncached + cache_read + cache_write,
+        output_tokens=read("output_tokens", prev.output_tokens),
+        reasoning_tokens=prev.reasoning_tokens if thinking is None else thinking,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+    )
+
+
 def from_native_response(response: Message, model: str) -> LLMResponse:
     tool_calls = [
         ToolCall(id=block.id, name=block.name, arguments=block.input)
@@ -323,14 +355,9 @@ def from_native_response(response: Message, model: str) -> LLMResponse:
 
     content = "".join(block.text for block in response.content if block.type == "text")
 
-    usage = response.usage
-
     return LLMResponse(
         message=AssistantMessage(content=content, tool_calls=tool_calls),
-        usage=TokenUsage(
-            input_tokens=usage.input_tokens,
-            output_tokens=usage.output_tokens,
-        ),
+        usage=usage_from_native(response.usage),
         model=model,
         finish_reason=to_finish_reason(response.stop_reason),
         response_id=response.id,

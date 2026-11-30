@@ -126,6 +126,7 @@ DALL-E, OpenAI Whisper and Deepgram default to a 300 s timeout when none is conf
 - On every call (`generate`, `agenerate`, `stream`, batch submit), any config, including the base `GenerationConfig`, is resolved into the provider's config class: bound model, then options, then the fields the call config sets explicitly to a non-`None` value. From a config of another provider class, only the base fields are read. An empty model on both sides raises `ConfigError`.
 - `reasoning_effort` and `parallel_tool_calls` are generic fields on `GenerationConfig`. Each adapter maps them to its native control, or logs a warning and skips the field when it has none. A provider-specific field in the resolved config wins over the generic one.
 - Strict JSON schema is always requested; the schema name comes from the schema's `title`.
+- Every billed token reaches `TokenUsage`, the same way for responses and streams. `input_tokens` includes cached input (`cache_read_tokens`/`cache_write_tokens` are a breakdown of it), and `output_tokens` includes reasoning (`reasoning_tokens` is a breakdown of it). Vendors split these differently: Anthropic leaves cache reads and writes out of `input_tokens`, and Gemini reports thinking (`thoughts_token_count`) and built-in tool prompts (`tool_use_prompt_token_count`) apart from its main counts. Each provider's `usage_from_*` mapper adds them back in.
 
 ## Current Domains
 

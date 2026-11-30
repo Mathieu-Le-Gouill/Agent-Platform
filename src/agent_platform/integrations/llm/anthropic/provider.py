@@ -41,6 +41,7 @@ from agent_platform.integrations.llm.anthropic.mappers import (
     from_native_response,
     to_native_messages,
     to_native_params,
+    usage_from_native,
 )
 from agent_platform.integrations.sdk_errors import (
     parse_retry_after,
@@ -264,21 +265,12 @@ class AnthropicLLM(
                         ],
                     )
                 elif event.type == "message_start":
-                    usage = TokenUsage(
-                        input_tokens=event.message.usage.input_tokens or 0,
-                        output_tokens=event.message.usage.output_tokens or 0,
-                    )
+                    usage = usage_from_native(event.message.usage)
                 elif event.type == "message_delta":
                     if event.delta.stop_reason is not None:
                         stop_reason = event.delta.stop_reason
                     if event.usage is not None:
-                        input_tokens = event.usage.input_tokens
-                        if input_tokens is None:
-                            input_tokens = usage.input_tokens if usage else 0
-                        usage = TokenUsage(
-                            input_tokens=input_tokens,
-                            output_tokens=event.usage.output_tokens or 0,
-                        )
+                        usage = usage_from_native(event.usage, usage)
 
             yield self._end_stream(call, usage, to_finish_reason(stop_reason))
 

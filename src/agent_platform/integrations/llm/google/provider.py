@@ -42,6 +42,7 @@ from agent_platform.integrations.llm.google.mappers import (
     from_native_response,
     to_native_config,
     to_native_contents,
+    usage_from_native,
 )
 
 if TYPE_CHECKING:
@@ -204,9 +205,6 @@ class GoogleLLM(
                             )
                             tool_call_count += 1
                 if chunk.usage_metadata is not None:
-                    usage = TokenUsage(
-                        input_tokens=chunk.usage_metadata.prompt_token_count or 0,
-                        output_tokens=chunk.usage_metadata.candidates_token_count or 0,
-                    )
+                    usage = usage_from_native(chunk.usage_metadata)
 
             yield self._end_stream(call, usage, to_finish_reason(raw_finish_reason))

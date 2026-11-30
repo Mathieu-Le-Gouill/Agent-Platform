@@ -177,6 +177,8 @@ class TestChat:
             "input_tokens": 10,
             "output_tokens": 5,
             "reasoning_tokens": 0,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
         }
         assert body["estimated_cost"] is None
         UUID(body["conversation_id"])

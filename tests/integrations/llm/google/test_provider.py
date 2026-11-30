@@ -8,6 +8,7 @@ from pydantic import BaseModel, SecretStr
 pytest.importorskip("google.genai")
 
 from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 
 from agent_platform.agents.tools.base import Tool
 from agent_platform.core.credentials import ClientOptions
@@ -38,6 +39,9 @@ from agent_platform.integrations.llm.google.mappers import (
 from agent_platform.integrations.llm.google.mappers import (
     to_native_contents as _to_native_contents,
 )
+from agent_platform.integrations.llm.google.mappers import (
+    usage_from_native as _usage_from_native,
+)
 from agent_platform.integrations.llm.google.provider import GoogleLLM
 from tests.helpers import assert_custom_construction_stored
 
@@ -54,10 +58,18 @@ def _function_call(id, name, args):
     return SimpleNamespace(id=id, name=name, args=args)
 
 
-def _response(parts, prompt_tokens=None, candidates_tokens=None, finish_reason="STOP"):
+def _response(
+    parts,
+    prompt_tokens=None,
+    candidates_tokens=None,
+    finish_reason="STOP",
+    thoughts_tokens=None,
+):
     usage = (
-        SimpleNamespace(
-            prompt_token_count=prompt_tokens, candidates_token_count=candidates_tokens
+        genai_types.GenerateContentResponseUsageMetadata(
+            prompt_token_count=prompt_tokens,
+            candidates_token_count=candidates_tokens,
+            thoughts_token_count=thoughts_tokens,
         )
         if prompt_tokens is not None or candidates_tokens is not None
         else None
@@ -332,6 +344,34 @@ class TestFromNativeResponse:
         result = _from_native_response(response, "gemini-2.5-flash")
         assert result.message.content == "Answer"
 
+    def test_thinking_tokens_count_as_output(self):
+        response = _response(
+            [_part(text="hi")],
+            prompt_tokens=7,
+            candidates_tokens=3,
+            thoughts_tokens=40,
+        )
+        result = _from_native_response(response, "gemini-2.5-flash")
+        assert result.usage == TokenUsage(
+            input_tokens=7, output_tokens=43, reasoning_tokens=40
+        )
+
+    def test_tool_use_prompt_and_cached_tokens_are_read(self):
+        usage = _usage_from_native(
+            genai_types.GenerateContentResponseUsageMetadata(
+                prompt_token_count=100,
+                tool_use_prompt_token_count=20,
+                cached_content_token_count=60,
+                candidates_token_count=5,
+            )
+        )
+        assert usage == TokenUsage(
+            input_tokens=120, output_tokens=5, cache_read_tokens=60
+        )
+
+    def test_missing_usage_reads_as_zero(self):
+        assert _usage_from_native(None) == TokenUsage()
+
     def test_extracts_text_and_tool_calls(self):
         response = _response(
             [
@@ -454,6 +494,7 @@ class TestGoogleLLMStream:
                 prompt_tokens=5,
                 candidates_tokens=10,
                 finish_reason="MAX_TOKENS",
+                thoughts_tokens=8,
             ),
         ]
 
@@ -469,7 +510,7 @@ class TestGoogleLLMStream:
 
         assert [c.delta for c in results] == ["Hello", " World", ""]
         assert [c.usage for c in results if c.usage is not None] == [
-            TokenUsage(input_tokens=5, output_tokens=10)
+            TokenUsage(input_tokens=5, output_tokens=18, reasoning_tokens=8)
         ]
         assert results[-1].finish_reason == FinishReason.LENGTH
 

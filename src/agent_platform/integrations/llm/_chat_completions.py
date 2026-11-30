@@ -20,7 +20,27 @@ from agent_platform.core.schemas.message import AssistantMessage
 from agent_platform.core.schemas.token import TokenUsage
 from agent_platform.integrations.llm._finish_reason import to_finish_reason
 
-__all__ = ["ChatCompletionStream", "from_chat_completion"]
+__all__ = ["ChatCompletionStream", "from_chat_completion", "usage_from_chat_completion"]
+
+
+def usage_from_chat_completion(usage: Any) -> TokenUsage:
+    """Read a chat-completions `usage` object; `None` reads as zero.
+
+    `prompt_tokens` already includes cached tokens and `completion_tokens`
+    already includes reasoning, so the details are only a breakdown. Hugging
+    Face's usage has no details at all, hence the structural reads.
+    """
+    if usage is None:
+        return TokenUsage()
+    prompt_details = getattr(usage, "prompt_tokens_details", None)
+    completion_details = getattr(usage, "completion_tokens_details", None)
+    return TokenUsage(
+        input_tokens=usage.prompt_tokens or 0,
+        output_tokens=usage.completion_tokens or 0,
+        reasoning_tokens=getattr(completion_details, "reasoning_tokens", None) or 0,
+        cache_read_tokens=getattr(prompt_details, "cached_tokens", None) or 0,
+        cache_write_tokens=getattr(prompt_details, "cache_write_tokens", None) or 0,
+    )
 
 
 def from_chat_completion(response: Any, model: str) -> LLMResponse:
@@ -30,13 +50,9 @@ def from_chat_completion(response: Any, model: str) -> LLMResponse:
         tool_call_from_json(tc.id, tc.function.name, tc.function.arguments)
         for tc in (message.tool_calls or [])
     ]
-    usage = response.usage
     return LLMResponse(
         message=AssistantMessage(content=message.content or "", tool_calls=tool_calls),
-        usage=TokenUsage(
-            input_tokens=usage.prompt_tokens if usage else 0,
-            output_tokens=usage.completion_tokens if usage else 0,
-        ),
+        usage=usage_from_chat_completion(response.usage),
         model=model,
         finish_reason=to_finish_reason(response.choices[0].finish_reason),
         response_id=response.id,
@@ -70,7 +86,4 @@ class ChatCompletionStream:
             if tool_call_deltas:
                 yield StreamChunk(delta="", tool_call_deltas=tool_call_deltas)
         if chunk.usage is not None:
-            self.usage = TokenUsage(
-                input_tokens=chunk.usage.prompt_tokens,
-                output_tokens=chunk.usage.completion_tokens,
-            )
+            self.usage = usage_from_chat_completion(chunk.usage)
