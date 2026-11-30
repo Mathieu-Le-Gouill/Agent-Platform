@@ -29,6 +29,7 @@ from agent_platform.core.schemas.message import (
     UserMessage,
 )
 from agent_platform.core.schemas.token import TokenUsage
+from agent_platform.core.usage import usage_budget
 from agent_platform.integrations.credentials import AnthropicCredentials
 from agent_platform.integrations.llm.anthropic.config import AnthropicGenerationConfig
 from agent_platform.integrations.llm.anthropic.mappers import (
@@ -1067,8 +1068,11 @@ class TestAnthropicLLMBatch:
         mock_client.messages.batches.results = AsyncMock(return_value=_gen())
 
         provider = AnthropicLLM(_creds())
-        results = await provider.fetch_batch_results("batch_1")
+        with usage_budget() as budget:
+            results = await provider.fetch_batch_results("batch_1")
 
+        assert budget.usage.requests == 1
+        assert budget.usage.tokens.total_tokens == 2
         assert results[0].custom_id == "r1"
         assert results[0].response is not None
         assert results[0].response.message.content == "hi"

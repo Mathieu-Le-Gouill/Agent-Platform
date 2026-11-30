@@ -216,4 +216,4 @@ class GoogleLLM(
                 yield self._end_stream(call, usage, to_finish_reason(raw_finish_reason))
             finally:
                 if not finished:
-                    self._record_unfinished_stream(usage)
+                    self._record_unfinished_stream(usage, resolved)

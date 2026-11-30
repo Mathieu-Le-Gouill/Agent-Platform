@@ -94,7 +94,9 @@ class ConversationAgent(Agent):
         # The conversation's cumulative usage, the one value saved in its
         # record. Bound for each whole turn, so every model call of the turn
         # counts, summaries and calls made inside tools included.
-        self._usage = UsageTally("conversation", conversation_usage_limits)
+        self._usage = UsageTally(
+            "conversation", conversation_usage_limits, cost_estimator=cost_estimator
+        )
 
     @property
     def usage(self) -> Usage:

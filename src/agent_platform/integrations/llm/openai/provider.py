@@ -32,7 +32,10 @@ from agent_platform.core.retry import with_retry
 from agent_platform.core.schemas import model_schema
 from agent_platform.core.schemas.message import Prompt
 from agent_platform.integrations.credentials import OpenAICredentials
-from agent_platform.integrations.llm._base import NativeLLMProvider
+from agent_platform.integrations.llm._base import (
+    NativeLLMProvider,
+    record_batch_results,
+)
 from agent_platform.integrations.llm._chat_completions import ChatCompletionStream
 from agent_platform.integrations.llm._finish_reason import to_finish_reason
 from agent_platform.integrations.llm.openai.config import OpenAIGenerationConfig
@@ -305,4 +308,5 @@ class OpenAILLM(
                         response=from_native_response(completion, completion.model),
                     )
                 )
+            record_batch_results(results)
             return results

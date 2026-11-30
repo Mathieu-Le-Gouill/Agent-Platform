@@ -122,7 +122,7 @@ The number a saved record carries to say which shape its content has, so a newer
 _Avoid_: Schema version, revision
 
 **Usage**:
-What model, embedding and tool calls consumed: billed tokens (cached input and reasoning included), model responses (requests), Tool Calls, and the input tokens of embedding calls, counted apart from the model's.
+What model, embedding and tool calls consumed: billed tokens (cached input and reasoning included), model responses (requests), Tool Calls, and the input tokens of embedding calls, counted apart from the model's. Its cost is the money estimate of those tokens, priced with the model each call requested.
 _Avoid_: Cost (reserved for money), consumption, quota
 
 **Usage Limit**:

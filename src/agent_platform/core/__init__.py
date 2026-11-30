@@ -68,6 +68,7 @@ from agent_platform.core.schemas import (
     model_schema,
 )
 from agent_platform.core.usage import (
+    UnpricedModelError,
     Usage,
     UsageLimitExceeded,
     UsageLimits,
@@ -76,6 +77,7 @@ from agent_platform.core.usage import (
 )
 
 __all__ = [
+    "UnpricedModelError",
     "Usage",
     "UsageLimitExceeded",
     "UsageLimits",

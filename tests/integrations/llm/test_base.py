@@ -15,6 +15,7 @@ from mistralai.models.mistralerror import MistralError
 from ollama import ResponseError
 from pydantic import SecretStr
 
+from agent_platform.core.cost import ModelPricing, StaticPricingTable
 from agent_platform.core.credentials import ClientOptions, Credentials
 from agent_platform.core.errors import ConfigError, ProviderError
 from agent_platform.core.interfaces.llm.config import GenerationConfig
@@ -27,7 +28,12 @@ from agent_platform.core.interfaces.llm.response import LLMResponse, StreamChunk
 from agent_platform.core.schemas.enums import FinishReason
 from agent_platform.core.schemas.message import Prompt, UserMessage
 from agent_platform.core.schemas.token import TokenUsage
-from agent_platform.core.usage import UsageLimitExceeded, UsageLimits, usage_budget
+from agent_platform.core.usage import (
+    UnpricedModelError,
+    UsageLimitExceeded,
+    UsageLimits,
+    usage_budget,
+)
 from agent_platform.integrations.credentials import (
     AnthropicCredentials,
     GoogleCredentials,
@@ -303,6 +309,43 @@ class TestUsageRecording:
         assert [c.delta for c in received] == ["answer", ""]
         assert received[-1].usage == TokenUsage(input_tokens=10, output_tokens=5)
         assert budget.usage.requests == 1
+
+
+async def _call(provider: FakeProvider, method: str) -> None:
+    if method == "generate":
+        provider.generate(_PROMPT)
+    elif method == "agenerate":
+        await provider.agenerate(_PROMPT)
+    else:
+        async for _ in provider.stream(_PROMPT):
+            pass
+
+
+class TestCostRecording:
+    @pytest.mark.parametrize("method", ["generate", "agenerate", "stream"])
+    async def test_a_call_is_priced_with_the_model_it_requested(self, method):
+        # The fake answers as "test-model"; only the requested id is priced.
+        pricing = StaticPricingTable(
+            {"fake-model": ModelPricing(input_per_1k=1.0, output_per_1k=2.0)}
+        )
+        provider = FakeUsageStreamingProvider([])
+
+        with usage_budget(cost_estimator=pricing) as budget:
+            await _call(provider, method)
+
+        assert budget.usage.cost == pytest.approx(10 / 1000 + 5 * 2 / 1000)
+
+    @pytest.mark.parametrize("method", ["generate", "agenerate", "stream"])
+    async def test_an_unpriced_model_never_reaches_the_vendor(self, method):
+        provider = FakeUsageStreamingProvider([])
+
+        with usage_budget(
+            UsageLimits(cost_limit=1.0), cost_estimator=StaticPricingTable({})
+        ):
+            with pytest.raises(UnpricedModelError, match="'fake-model'"):
+                await _call(provider, method)
+
+        assert provider.vendor_calls == 0
 
 
 class TestGenerate:

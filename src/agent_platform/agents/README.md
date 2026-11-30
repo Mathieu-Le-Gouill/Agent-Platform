@@ -77,7 +77,7 @@ ToolError
 - **Per-tool `timeout`/`max_concurrency`, not `CircuitBreaker`/`RateLimiter`.** One slow or runaway tool is a per-call failure; those two guard a call site's sustained traffic. Their one call site is the LLM fallback chain (`FallbackLLMProvider`), not tools.
 - **LLM fallback is opt-in:** `build_agent` wraps the LLM in `FallbackLLMProvider` (see `core/README.md`) only when `Settings.fallback_llm_models` is non-empty.
 - **Token usage:** `ConversationAgent.with_conversation()` gives each fork its own `TokenUsageAggregator` (see `core/README.md`); `/chat` returns the conversation's total as `ChatResponse.usage`.
-- **Usage limits** (`core/usage.py`, see `core/README.md`): `AgentExecutor(usage_limits=UsageLimits(...))` caps each run, counting every model call and tool call made inside it, those of components and agents inside tools included. `agent_node`/`handoff_node` pass `usage_limits` through. `Agent.act()`/`act_stream()` refuse a batch of tool calls that would pass `tool_calls_limit` before any of them runs; the streaming loop checks the whole batch first, since it runs one `act_stream` per call. `UsageLimitExceeded` is never wrapped: `Agent` lets it through instead of turning it into `AgentThinkError`, and `ToolRegistry` and `safe_call`/`safe_stream` let it through instead of turning it into a tool error the model would read. The billed response that crossed a limit is appended to the turn's messages and kept in `error.last_message`. An empty response's usage is now recorded before `AgentThinkError` is raised.
+- **Usage limits** (`core/usage.py`, see `core/README.md`): `AgentExecutor(usage_limits=UsageLimits(...))` caps each run, counting every model call and tool call made inside it, those of components and agents inside tools included. `agent_node`/`handoff_node` pass `usage_limits` through. The run and conversation scopes are priced by the agent's `cost_estimator`, so a `cost_limit` without one raises `ConfigError` when the executor or `ConversationAgent` is built. `Agent.act()`/`act_stream()` refuse a batch of tool calls that would pass `tool_calls_limit` before any of them runs; the streaming loop checks the whole batch first, since it runs one `act_stream` per call. `UsageLimitExceeded` is never wrapped: `Agent` lets it through instead of turning it into `AgentThinkError`, and `ToolRegistry` and `safe_call`/`safe_stream` let it through instead of turning it into a tool error the model would read. The billed response that crossed a limit is appended to the turn's messages and kept in `error.last_message`. An empty response's usage is now recorded before `AgentThinkError` is raised.
 
 ## Infrastructure notes
 
@@ -108,6 +108,8 @@ ToolError
   `TokenUsage` and `emit(ModelCost(...))` stamps it onto the enclosing span
   (the provider's own `chat` span is already closed by then). When several
   model calls share one `invoke_agent` span the attribute reports the latest.
+  A model the estimator has no price for emits nothing, and
+  `Agent.estimated_cost` is then `None`.
 
   `AgentExecutor.run`/`run_with_messages`/`run_streaming` take an optional
   `conversation_id` and set it on the `AgentRun` observation;

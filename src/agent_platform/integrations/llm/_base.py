@@ -17,6 +17,7 @@ from agent_platform.core.credentials import (
 )
 from agent_platform.core.errors import ConfigError, PlatformError, ProviderError
 from agent_platform.core.interfaces.llm.base import BaseLLMProvider, GenerationConfigT
+from agent_platform.core.interfaces.llm.batch import BatchResult
 from agent_platform.core.interfaces.llm.config import GenerationConfig
 from agent_platform.core.interfaces.llm.errors import (
     LLMContextWindowError,
@@ -32,6 +33,7 @@ from agent_platform.core.schemas.token import TokenUsage
 from agent_platform.core.usage import (
     UsageLimitExceeded,
     check_before_request,
+    record_batch_usage,
     record_llm_usage,
 )
 from agent_platform.integrations.sdk_errors import is_transient_status
@@ -62,6 +64,11 @@ SyncClientT = TypeVar("SyncClientT")
 # shared by `_invoke_sync`/`_invoke_async` (same shape either way, only one
 # is awaited) and consumed by `_from_native`.
 ResponseT = TypeVar("ResponseT")
+
+
+def record_batch_results(results: Sequence[BatchResult]) -> None:
+    """Count a fetched batch's responses toward the bound usage scopes."""
+    record_batch_usage([r.response for r in results if r.response is not None])
 
 
 class NativeLLMProvider(
@@ -278,7 +285,8 @@ class NativeLLMProvider(
         tools: Sequence[ToolSpec] | None = None,
     ) -> LLMResponse:
         resolved = self._resolve(config)
-        check_before_request()
+        model = self._model_name(resolved)
+        check_before_request(model)
 
         def attempt() -> LLMResponse:
             return self._attempt_sync(prompt, resolved, tools)
@@ -288,7 +296,7 @@ class NativeLLMProvider(
         except Exception as exc:
             self._log_failure(exc)
             raise
-        record_llm_usage(response.usage, response=response)
+        record_llm_usage(response.usage, model=model, response=response)
         return response
 
     async def agenerate(
@@ -298,7 +306,8 @@ class NativeLLMProvider(
         tools: Sequence[ToolSpec] | None = None,
     ) -> LLMResponse:
         resolved = self._resolve(config)
-        check_before_request()
+        model = self._model_name(resolved)
+        check_before_request(model)
 
         async def attempt() -> LLMResponse:
             return await self._attempt_async(prompt, resolved, tools)
@@ -310,7 +319,7 @@ class NativeLLMProvider(
         except Exception as exc:
             self._log_failure(exc)
             raise
-        record_llm_usage(response.usage, response=response)
+        record_llm_usage(response.usage, model=model, response=response)
         return response
 
     def _log_failure(self, exc: Exception) -> None:
@@ -441,7 +450,8 @@ class NativeLLMProvider(
         """Stream the response; see `integrations/README.md` for the errors it raises."""
         # A client disconnect cancels the task: `asyncio.CancelledError` is a
         # `BaseException`, so it passes through untranslated.
-        check_before_request()
+        model = self._model_name(self._resolve(config))
+        check_before_request(model)
         try:
             # `aclosing`: closing this stream early closes the vendor stream at
             # once, in this context, so it records what was billed so far.
@@ -459,7 +469,7 @@ class NativeLLMProvider(
                     # once the caller has the whole response.
                     exceeded: UsageLimitExceeded | None = None
                     try:
-                        record_llm_usage(chunk.usage)
+                        record_llm_usage(chunk.usage, model=model)
                     except UsageLimitExceeded as exc:
                         exceeded = exc
                     yield chunk
@@ -470,8 +480,9 @@ class NativeLLMProvider(
         except Exception as exc:
             raise self._translate(exc) from exc
 
-    @staticmethod
-    def _record_unfinished_stream(usage: TokenUsage | None) -> None:
+    def _record_unfinished_stream(
+        self, usage: TokenUsage | None, config: GenerationConfigT
+    ) -> None:
         """Record the usage a vendor reported before its stream stopped early.
 
         For a stream closed, cancelled or failed before its last chunk: the
@@ -481,7 +492,7 @@ class NativeLLMProvider(
         if usage is None:
             return
         try:
-            record_llm_usage(usage)
+            record_llm_usage(usage, model=self._model_name(config))
         except UsageLimitExceeded:
             pass
 

@@ -10,6 +10,8 @@ from agent_platform.agents.errors import (
 from agent_platform.agents.executor import AgentExecutor
 from agent_platform.agents.tools.base import Tool
 from agent_platform.agents.tools.registry import ToolRegistry
+from agent_platform.core.cost import ModelPricing, StaticPricingTable
+from agent_platform.core.errors import ConfigError
 from agent_platform.core.interfaces.llm.structured import StructuredOutputError
 from agent_platform.core.schemas.message import Prompt, UserMessage
 from agent_platform.core.schemas.token import TokenUsage
@@ -397,10 +399,19 @@ class _CountingTool(Tool):
         return "ok"
 
 
-def _counting_agent(llm: ScriptedLLM, tool: _CountingTool) -> Agent:
+def _counting_agent(
+    llm: ScriptedLLM,
+    tool: _CountingTool,
+    cost_estimator: StaticPricingTable | None = None,
+) -> Agent:
     registry = ToolRegistry()
     registry.register(tool)
-    return Agent(name="limited", llm=llm, tool_registry=registry)
+    return Agent(
+        name="limited",
+        llm=llm,
+        tool_registry=registry,
+        cost_estimator=cost_estimator,
+    )
 
 
 def _tool_turn(*call_ids: str):
@@ -485,6 +496,31 @@ class TestExecutorUsageLimits:
         assert caught.value.limit_name == "input_tokens_limit"
         assert caught.value.usage.tokens.input_tokens == 110
         assert llm.vendor_calls == 1
+
+    def test_a_cost_limit_needs_the_agents_estimator(self):
+        with pytest.raises(ConfigError, match="needs a cost estimator"):
+            AgentExecutor(
+                Agent(name="limited", llm=ScriptedLLM([])),
+                usage_limits=UsageLimits(cost_limit=1.0),
+            )
+
+    async def test_the_run_is_priced_with_the_agents_estimator(self):
+        # $1 per 1k tokens: the first answer (15 tokens) leaves 0.015 of 0.02,
+        # the second passes it.
+        pricing = StaticPricingTable(
+            {"scripted-model": ModelPricing(input_per_1k=1.0, output_per_1k=1.0)}
+        )
+        llm = ScriptedLLM([_tool_turn("a"), usage_response("done")])
+        ex = AgentExecutor(
+            _counting_agent(llm, _CountingTool(), cost_estimator=pricing),
+            usage_limits=UsageLimits(cost_limit=0.02),
+        )
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            await ex.run("go")
+
+        assert caught.value.limit_name == "cost_limit"
+        assert caught.value.usage.cost == pytest.approx(0.03)
 
     async def test_each_run_starts_its_own_tally(self):
         llm = ScriptedLLM([usage_response("one"), usage_response("two")])

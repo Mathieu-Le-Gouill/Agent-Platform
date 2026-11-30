@@ -15,7 +15,8 @@ from agent_platform.agents.errors import (
 )
 from agent_platform.agents.tools.base import Tool
 from agent_platform.agents.tools.registry import ToolRegistry
-from agent_platform.core.errors import ProviderError
+from agent_platform.core.cost import ModelPricing, StaticPricingTable
+from agent_platform.core.errors import ConfigError, ProviderError
 from agent_platform.core.persistence import InMemoryCheckpointer
 from agent_platform.core.schemas.conversation_record import ConversationRecord
 from agent_platform.core.schemas.message import (
@@ -570,6 +571,32 @@ class _FailingOnceCheckpointer(InMemoryCheckpointer[ConversationRecord]):
 
 
 class TestConversationUsageLimits:
+    async def test_the_saved_usage_carries_its_cost(self):
+        pricing = StaticPricingTable(
+            {"scripted-model": ModelPricing(input_per_1k=1.0, output_per_1k=1.0)}
+        )
+        checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
+        agent = ConversationAgent(
+            name="conv",
+            llm=ScriptedLLM([usage_response("one")]),
+            checkpointer=checkpointer,
+            cost_estimator=pricing,
+        )
+
+        await agent.chat("Hi")
+
+        saved = await checkpointer.load(str(agent.conversation_id))
+        assert saved is not None
+        assert saved.usage.cost == pytest.approx(0.015)
+
+    def test_a_conversation_cost_limit_needs_an_estimator(self):
+        with pytest.raises(ConfigError, match="needs a cost estimator"):
+            ConversationAgent(
+                name="conv",
+                llm=ScriptedLLM([]),
+                conversation_usage_limits=UsageLimits(cost_limit=1.0),
+            )
+
     async def test_the_conversation_limit_spans_turns(self):
         llm = ScriptedLLM([usage_response("one"), usage_response("two")])
         checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()

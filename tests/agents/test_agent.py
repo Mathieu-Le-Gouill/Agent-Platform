@@ -172,7 +172,7 @@ class TestAgentEstimatedCost:
 
         assert agent.estimated_cost == pytest.approx(1.0 + 1.0)
 
-    def test_unpriced_model_returns_zero(self, mock_llm, registry):
+    def test_unpriced_model_has_no_cost(self, mock_llm, registry):
         pricing = StaticPricingTable({})
         agent = Agent(
             name="priced-agent",
@@ -183,7 +183,29 @@ class TestAgentEstimatedCost:
             cost_estimator=pricing,
         )
 
-        assert agent.estimated_cost == 0.0
+        assert agent.estimated_cost is None
+
+    async def test_an_unpriced_call_emits_no_model_cost(
+        self, mock_llm, registry, mocker
+    ):
+        emit = mocker.patch("agent_platform.agents.agent.emit")
+        agent = Agent(
+            name="priced-agent",
+            llm=mock_llm,
+            tool_registry=registry,
+            model="unknown-model",
+            cost_estimator=StaticPricingTable({}),
+        )
+        mock_llm.agenerate.return_value = make_fake_llm_response(content="hi")
+
+        await agent.think([UserMessage(content="hi")])
+
+        emit.assert_not_called()
+
+    def test_cost_estimator_is_exposed(self, mock_llm, registry):
+        pricing = StaticPricingTable({})
+        agent = Agent(name="a", llm=mock_llm, cost_estimator=pricing)
+        assert agent.cost_estimator is pricing
 
 
 class TestAgentThink:

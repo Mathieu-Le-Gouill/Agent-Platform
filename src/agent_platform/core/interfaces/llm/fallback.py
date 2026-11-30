@@ -10,9 +10,13 @@ from agent_platform.core.interfaces.llm.response import LLMResponse, StreamChunk
 from agent_platform.core.interfaces.llm.tool_spec import ToolSpec
 from agent_platform.core.resilience import CircuitBreaker, CircuitState, RateLimiter
 from agent_platform.core.schemas.message import Prompt
-from agent_platform.core.usage import UsageLimitExceeded
+from agent_platform.core.usage import UnpricedModelError, UsageLimitExceeded
 
 __all__ = ["FallbackEntry", "FallbackLLMProvider"]
+
+# A limit, or a cost limit's missing price, belongs to the caller, not the
+# provider: falling through to the next entry would hide it.
+_CALLER_ERRORS = (UsageLimitExceeded, UnpricedModelError)
 
 
 def _all_failed(last_exc: Exception | None) -> ProviderError:
@@ -94,9 +98,7 @@ class FallbackLLMProvider(BaseLLMProvider):
                     self._config_for(config, entry.model),
                     tools,
                 )
-            except UsageLimitExceeded:
-                # A limit is the caller's, not the provider's: another entry
-                # would pass it too.
+            except _CALLER_ERRORS:
                 raise
             except Exception as exc:  # noqa: BLE001 - any provider failure falls through
                 last_exc = exc
@@ -122,7 +124,7 @@ class FallbackLLMProvider(BaseLLMProvider):
                     self._config_for(config, entry.model),
                     tools,
                 )
-            except UsageLimitExceeded:
+            except _CALLER_ERRORS:
                 raise
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
@@ -153,7 +155,7 @@ class FallbackLLMProvider(BaseLLMProvider):
                 ):
                     yielded_any = True
                     yield chunk
-            except UsageLimitExceeded:
+            except _CALLER_ERRORS:
                 raise
             except Exception as exc:  # noqa: BLE001
                 circuit.record_error(exc)

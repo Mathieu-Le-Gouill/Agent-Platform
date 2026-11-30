@@ -103,10 +103,14 @@ class Agent:
         return self._usage_aggregator.total_for(self._usage_key)
 
     @property
+    def cost_estimator(self) -> CostEstimator | None:
+        return self._cost_estimator
+
+    @property
     def estimated_cost(self) -> float | None:
         """Estimated dollar cost of `token_usage` so far, or `None` when no
-        `cost_estimator` was injected (as opposed to `0.0`, a priced-but-free
-        result, which a missing estimator can't produce)."""
+        `cost_estimator` was injected or it has no price for `model` (as
+        opposed to `0.0`, a priced-but-free result)."""
         if self._cost_estimator is None:
             return None
         return self._cost_estimator.cost_for(self._model, self.token_usage)
@@ -202,13 +206,10 @@ class Agent:
             self._usage_aggregator.record(self._usage_key, usage)
         if self._cost_estimator is None:
             return
-        emit(
-            ModelCost(
-                agent_name=self._name,
-                model=self._model,
-                cost=self._cost_estimator.cost_for(self._model, usage),
-            )
-        )
+        cost = self._cost_estimator.cost_for(self._model, usage)
+        if cost is None:
+            return
+        emit(ModelCost(agent_name=self._name, model=self._model, cost=cost))
 
     async def _generate_from_stream(
         self, messages: list[Message]

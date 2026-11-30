@@ -14,7 +14,7 @@ from agent_platform.core.interfaces.embeddings.response import EmbeddingResponse
 from agent_platform.core.retry import with_retry
 from agent_platform.core.schemas.chunk import TextChunk
 from agent_platform.core.schemas.embedding import Embedding
-from agent_platform.core.usage import record_embedding_usage
+from agent_platform.core.usage import check_before_embedding, record_embedding_usage
 from agent_platform.integrations.sdk_errors import translate_sdk_error
 
 _ERROR_MESSAGE = "Embedding generation failed"
@@ -53,13 +53,19 @@ class NativeEmbeddingProvider(
     ) -> EmbedResult:
         """Embed `texts` via the async native call."""
 
+    def _checked(self, config: EmbeddingConfigT | None) -> EmbeddingConfigT:
+        """Resolve the config, and refuse the call a cost limit forbids."""
+        config = config or self._default_config()
+        check_before_embedding(config.model)
+        return config
+
     def _document_response(
         self,
         items: Sequence[TextChunk],
         result: EmbedResult,
         config: EmbeddingConfigT,
     ) -> EmbeddingResponse:
-        record_embedding_usage(result.input_tokens)
+        record_embedding_usage(result.input_tokens, model=config.model)
         vectors = result.vectors
         if len(vectors) != len(items):
             raise ProviderError(
@@ -79,7 +85,7 @@ class NativeEmbeddingProvider(
     def _query_response(
         self, result: EmbedResult, config: EmbeddingConfigT
     ) -> EmbeddingResponse:
-        record_embedding_usage(result.input_tokens)
+        record_embedding_usage(result.input_tokens, model=config.model)
         return EmbeddingResponse(
             embeddings=[Embedding.from_list(result.vectors[0])],
             model=config.model,
@@ -91,7 +97,7 @@ class NativeEmbeddingProvider(
         items: Sequence[TextChunk],
         config: EmbeddingConfigT | None = None,
     ) -> EmbeddingResponse:
-        config = config or self._default_config()
+        config = self._checked(config)
         result = self._embed_sync([item.text for item in items], config)
         return self._document_response(items, result, config)
 
@@ -102,7 +108,7 @@ class NativeEmbeddingProvider(
         items: Sequence[TextChunk],
         config: EmbeddingConfigT | None = None,
     ) -> EmbeddingResponse:
-        config = config or self._default_config()
+        config = self._checked(config)
         result = await self._embed_async([item.text for item in items], config)
         return self._document_response(items, result, config)
 
@@ -111,7 +117,7 @@ class NativeEmbeddingProvider(
         query: str,
         config: EmbeddingConfigT | None = None,
     ) -> EmbeddingResponse:
-        config = config or self._default_config()
+        config = self._checked(config)
         return self._query_response(self._embed_sync([query], config), config)
 
     @error_logged(re_raise=ProviderError, message=_ERROR_MESSAGE)
@@ -121,5 +127,5 @@ class NativeEmbeddingProvider(
         query: str,
         config: EmbeddingConfigT | None = None,
     ) -> EmbeddingResponse:
-        config = config or self._default_config()
+        config = self._checked(config)
         return self._query_response(await self._embed_async([query], config), config)

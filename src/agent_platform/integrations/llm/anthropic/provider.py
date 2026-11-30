@@ -33,7 +33,10 @@ from agent_platform.core.schemas import model_schema
 from agent_platform.core.schemas.message import Prompt
 from agent_platform.core.schemas.token import TokenUsage
 from agent_platform.integrations.credentials import AnthropicCredentials
-from agent_platform.integrations.llm._base import NativeLLMProvider
+from agent_platform.integrations.llm._base import (
+    NativeLLMProvider,
+    record_batch_results,
+)
 from agent_platform.integrations.llm._finish_reason import to_finish_reason
 from agent_platform.integrations.llm.anthropic.config import AnthropicGenerationConfig
 from agent_platform.integrations.llm.anthropic.mappers import (
@@ -280,7 +283,7 @@ class AnthropicLLM(
                 yield self._end_stream(call, usage, to_finish_reason(stop_reason))
             finally:
                 if not finished:
-                    self._record_unfinished_stream(usage)
+                    self._record_unfinished_stream(usage, resolved)
 
     # Not retried: a failure after the request left may mean the batch was
     # created and will be billed, and a second submission would run it twice.
@@ -347,4 +350,5 @@ class AnthropicLLM(
                             error=f"{entry.result.type}: {getattr(entry.result, 'error', '')}",
                         )
                     )
+            record_batch_results(results)
             return results

@@ -4,14 +4,14 @@ import httpx
 import openai
 import pytest
 
-from agent_platform.core.errors import ProviderError
+from agent_platform.core.errors import PlatformError, ProviderError
 from agent_platform.core.interfaces.llm.fallback import (
     FallbackEntry,
     FallbackLLMProvider,
 )
 from agent_platform.core.resilience import CircuitState, RateLimiter
 from agent_platform.core.schemas.message import Prompt
-from agent_platform.core.usage import Usage, UsageLimitExceeded
+from agent_platform.core.usage import UnpricedModelError, Usage, UsageLimitExceeded
 from agent_platform.integrations.llm.openai.provider import OpenAILLM
 from tests.helpers import (
     make_fake_llm_response,
@@ -38,13 +38,17 @@ class TestConstruction:
             FallbackLLMProvider([])
 
 
-def _limit_error() -> UsageLimitExceeded:
-    return UsageLimitExceeded(
-        "limit", scope="run", limit_name="request_limit", limit=1, usage=Usage()
-    )
+@pytest.fixture(params=["usage_limit", "unpriced_model"])
+def caller_error(request) -> PlatformError:
+    """An error the caller owns: another entry would hit it too."""
+    if request.param == "usage_limit":
+        return UsageLimitExceeded(
+            "limit", scope="run", limit_name="request_limit", limit=1, usage=Usage()
+        )
+    return UnpricedModelError("model-a", "run")
 
 
-class TestUsageLimitIsNotFallenThrough:
+class TestCallerErrorIsNotFallenThrough:
     def _chain(self, primary, secondary) -> FallbackLLMProvider:
         return FallbackLLMProvider(
             [
@@ -53,31 +57,31 @@ class TestUsageLimitIsNotFallenThrough:
             ]
         )
 
-    def test_generate(self, prompt):
+    def test_generate(self, prompt, caller_error):
         primary, secondary = _mock_provider(), _mock_provider()
-        error = _limit_error()
+        error = caller_error
         primary.generate.side_effect = error
 
-        with pytest.raises(UsageLimitExceeded) as caught:
+        with pytest.raises(PlatformError) as caught:
             self._chain(primary, secondary).generate(prompt)
 
         assert caught.value is error
         secondary.generate.assert_not_called()
 
-    async def test_agenerate(self, prompt):
+    async def test_agenerate(self, prompt, caller_error):
         primary, secondary = _mock_provider(), _mock_provider()
-        error = _limit_error()
+        error = caller_error
         primary.agenerate.side_effect = error
 
-        with pytest.raises(UsageLimitExceeded) as caught:
+        with pytest.raises(PlatformError) as caught:
             await self._chain(primary, secondary).agenerate(prompt)
 
         assert caught.value is error
         secondary.agenerate.assert_not_called()
 
-    async def test_stream(self, prompt):
+    async def test_stream(self, prompt, caller_error):
         primary, secondary = _mock_provider(), _mock_provider()
-        error = _limit_error()
+        error = caller_error
 
         async def refused(*args, **kwargs):
             raise error
@@ -85,7 +89,7 @@ class TestUsageLimitIsNotFallenThrough:
 
         primary.stream.side_effect = refused
 
-        with pytest.raises(UsageLimitExceeded) as caught:
+        with pytest.raises(PlatformError) as caught:
             async for _ in self._chain(primary, secondary).stream(prompt):
                 pass
 

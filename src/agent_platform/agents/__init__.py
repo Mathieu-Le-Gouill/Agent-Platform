@@ -23,6 +23,7 @@ from agent_platform.agents.tools.search.tool import (
 )
 from agent_platform.agents.tools.transcribe.tool import TranscribeInput, TranscribeTool
 from agent_platform.core.usage import (
+    UnpricedModelError,
     Usage,
     UsageLimitExceeded,
     UsageLimits,
@@ -31,6 +32,7 @@ from agent_platform.core.usage import (
 )
 
 __all__ = [
+    "UnpricedModelError",
     "Usage",
     "UsageLimitExceeded",
     "UsageLimits",

@@ -230,11 +230,15 @@ class AgentExecutor:
         self._agent = agent
         self._max_iterations = max_iterations
         self._usage_limits = usage_limits
+        # Built once now so a cost_limit without an estimator fails here.
+        self._run_tally()
 
     def _run_tally(self) -> UsageTally | None:
         if self._usage_limits is None:
             return None
-        return UsageTally("run", self._usage_limits)
+        return UsageTally(
+            "run", self._usage_limits, cost_estimator=self._agent.cost_estimator
+        )
 
     @property
     def agent(self) -> Agent:
