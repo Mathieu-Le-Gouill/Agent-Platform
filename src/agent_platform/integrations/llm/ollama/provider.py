@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import httpx
-from ollama import AsyncClient, ChatResponse, Client, ResponseError
+from ollama import AsyncClient, ChatResponse, Client, ListResponse, ResponseError
 
 from agent_platform.core.credentials import (
     ClientOptions,
@@ -14,6 +14,7 @@ from agent_platform.core.credentials import (
     resolve_credentials,
     resolve_max_retries,
 )
+from agent_platform.core.errors import ConfigError
 from agent_platform.core.interfaces.llm.config import GenerationConfig
 from agent_platform.core.interfaces.llm.response import (
     LLMResponse,
@@ -126,6 +127,8 @@ class OllamaLLM(
         config: OllamaGenerationConfig,
         tools: Sequence[ToolSpec] | None,
     ) -> ChatResponse:
+        if config.expected_digest is not None:
+            _check_digest(client.list(), config.model, config.expected_digest)
         messages = to_native_messages(prompt)
         params = to_native_params(config, has_tools=bool(tools))
         if tools:
@@ -140,12 +143,22 @@ class OllamaLLM(
         config: OllamaGenerationConfig,
         tools: Sequence[ToolSpec] | None,
     ) -> ChatResponse:
+        await self._verify_digest(client, config)
         messages = to_native_messages(prompt)
         params = to_native_params(config, has_tools=bool(tools))
         if tools:
             params["tools"] = [self._tool_to_schema(t) for t in tools]
 
         return await client.chat(model=config.model, messages=messages, **params)
+
+    # Checked before every call, not once, so a tag re-pulled mid-process fails
+    # the next call. `list` and `chat` are separate requests: replicas behind
+    # one URL that hold different weights can still slip between the two.
+    async def _verify_digest(
+        self, client: AsyncClient, config: OllamaGenerationConfig
+    ) -> None:
+        if config.expected_digest is not None:
+            _check_digest(await client.list(), config.model, config.expected_digest)
 
     def _from_native(self, response: ChatResponse, model: str) -> LLMResponse:
         return from_native_response(response, model)
@@ -164,6 +177,7 @@ class OllamaLLM(
             params["tools"] = [self._tool_to_schema(t) for t in tools]
 
         with self._observe(resolved) as call:
+            await self._verify_digest(client, resolved)
             usage: TokenUsage | None = None
             raw_finish_reason: str | None = None
             tool_call_count = 0
@@ -207,3 +221,32 @@ class OllamaLLM(
                 to_finish_reason(raw_finish_reason),
                 served_model or resolved.model,
             )
+
+
+def _check_digest(listing: ListResponse, model: str, expected: str) -> None:
+    """Raise `ConfigError` unless the server lists `model` at the `expected` digest.
+
+    The host stays out of the message: a base URL may embed credentials.
+    """
+    model = _with_tag(model)
+    listed = {entry.model: entry.digest for entry in listing.models}
+    if model not in listed:
+        raise ConfigError(
+            f"ollama model {model!r} not found on the server: "
+            "cannot check its expected_digest",
+            code="llm_model_not_found",
+        )
+    if listed[model] != expected:
+        raise ConfigError(
+            f"ollama model {model!r} has digest {listed[model]!r}, "
+            f"expected {expected!r}",
+            code="llm_model_digest_mismatch",
+        )
+
+
+def _with_tag(model: str) -> str:
+    # Ollama lists every model with its tag and defaults a missing one to
+    # `latest`; a colon before the last `/` belongs to a registry port.
+    if ":" in model.rsplit("/", 1)[-1]:
+        return model
+    return f"{model}:latest"

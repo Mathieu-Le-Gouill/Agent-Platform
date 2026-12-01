@@ -48,7 +48,7 @@ when the conversions are provider-specific rather than shared. Providers with on
 inline dict-literal conversions (a couple of lines, no free functions) don't get a
 `mappers.py`, adding one would be ceremony without removing real duplication.
 
-An LLM mapper sets `LLMResponse.model` to the model id the vendor reports it served, falling back to the requested model only when the vendor reports none. A stream's final chunk (`_end_stream`) carries the served model the same way, from the first event that names one.
+An LLM mapper sets `LLMResponse.model` to the model id the vendor reports it served, falling back to the requested model only when the vendor reports none. A stream's final chunk (`_end_stream`) carries the served model the same way, from the first event that names one. An Ollama tag can be re-pulled to new weights under the same name, so `OllamaGenerationConfig.expected_digest` pins the 64-hex digest `/api/tags` lists for the model: every call first lists the models and raises `ConfigError` (`llm_model_not_found` / `llm_model_digest_mismatch`) before any chat request when the model is missing or its digest differs.
 
 **Exception:** `loader/` uses `strategies/` instead of `<provider>/` because each strategy handles a different media type (text, image, audio, video) rather than a different vendor; per-media-type ABCs and configs live in `core/interfaces/loader/{text,image,audio,video}/`, concrete loaders in `loader/strategies/`. `loader/composite/` holds `AutoLoader` (dispatches to the right strategy by file extension) and `MultiLoader` (loads heterogeneous sources via `AutoLoader`), both re-exported through `loader/__init__.py` like any other provider.
 
