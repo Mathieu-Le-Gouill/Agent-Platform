@@ -12,16 +12,6 @@ __all__ = ["apply_rerank_results", "build_relevance_scores"]
 ResultT = TypeVar("ResultT")
 
 
-def _min_max_normalize(raw: list[float | None]) -> list[float | None]:
-    values = [v for v in raw if v is not None]
-    if not values:
-        return raw
-    lo, hi = min(values), max(values)
-    if hi == lo:
-        return [1.0 if v is not None else None for v in raw]
-    return [None if v is None else (v - lo) / (hi - lo) for v in raw]
-
-
 def build_relevance_scores(
     raw: list[float | None], *, normalize: bool
 ) -> list[Score | None]:
@@ -67,3 +57,13 @@ def apply_rerank_results(
     if config.top_k is not None:
         reranked = reranked[: config.top_k]
     return reranked
+
+
+def _min_max_normalize(raw: list[float | None]) -> list[float | None]:
+    values = [v for v in raw if v is not None]
+    if not values:
+        return raw
+    lo, hi = min(values), max(values)
+    if hi == lo:
+        return [1.0 if v is not None else None for v in raw]
+    return [None if v is None else (v - lo) / (hi - lo) for v in raw]

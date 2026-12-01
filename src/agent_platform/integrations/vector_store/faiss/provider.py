@@ -30,22 +30,6 @@ _STORE = "FAISS"
 _MAX_IDS_SHOWN = 5
 
 
-def _reject_repeated_ids(documents: list[TextChunk]) -> None:
-    counts = Counter(doc.id for doc in documents)
-    repeated = [str(chunk_id) for chunk_id, n in counts.items() if n > 1]
-    if repeated:
-        shown = ", ".join(repeated[:_MAX_IDS_SHOWN])
-        more = len(repeated) - _MAX_IDS_SHOWN
-        suffix = f" and {more} more" if more > 0 else ""
-        raise ValidationError(
-            f"FAISS add got repeated chunk ids in one batch: {shown}{suffix}"
-        )
-
-
-def _resolve_key(index_path: str | None) -> str | None:
-    return str(Path(index_path).resolve()) if index_path else None
-
-
 class FAISSStore(BaseVectorStore[FAISSConfig]):
     """Local, in-process vector store backed directly by `faiss-cpu`.
 
@@ -283,3 +267,19 @@ class FAISSStore(BaseVectorStore[FAISSConfig]):
         filter: dict[str, Any] | None = None,
     ) -> list[tuple[TextChunk, Score]]:
         return await self._search(query_vector, k, config, filter)
+
+
+def _reject_repeated_ids(documents: list[TextChunk]) -> None:
+    counts = Counter(doc.id for doc in documents)
+    repeated = [str(chunk_id) for chunk_id, n in counts.items() if n > 1]
+    if repeated:
+        shown = ", ".join(repeated[:_MAX_IDS_SHOWN])
+        more = len(repeated) - _MAX_IDS_SHOWN
+        suffix = f" and {more} more" if more > 0 else ""
+        raise ValidationError(
+            f"FAISS add got repeated chunk ids in one batch: {shown}{suffix}"
+        )
+
+
+def _resolve_key(index_path: str | None) -> str | None:
+    return str(Path(index_path).resolve()) if index_path else None

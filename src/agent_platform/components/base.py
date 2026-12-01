@@ -14,12 +14,6 @@ NewOutputT = TypeVar("NewOutputT")
 _CAMEL_BOUNDARY = re.compile(r"(?<!^)(?=[A-Z])")
 
 
-def _default_operation_name(cls: type) -> str:
-    # Leading underscores are a Python visibility marker, not part of the name
-    # an operator reads in a trace.
-    return _CAMEL_BOUNDARY.sub("_", cls.__name__.lstrip("_")).lower()
-
-
 class Component(ABC, Generic[InputT, OutputT]):
     #: Span/operation name for one `arun`. Defaults to the class name in
     #: snake_case; override where a standard name exists (`Embedder` reports
@@ -53,6 +47,13 @@ class Component(ABC, Generic[InputT, OutputT]):
         self, other: Component[OutputT, NewOutputT]
     ) -> Component[InputT, NewOutputT]:
         return _Chain(self, other)
+
+
+# Above `_Chain`: defining it runs `Component.__init_subclass__`, which calls this.
+def _default_operation_name(cls: type) -> str:
+    # Leading underscores are a Python visibility marker, not part of the name
+    # an operator reads in a trace.
+    return _CAMEL_BOUNDARY.sub("_", cls.__name__.lstrip("_")).lower()
 
 
 class _Chain(Component[InputT, NewOutputT], Generic[InputT, OutputT, NewOutputT]):

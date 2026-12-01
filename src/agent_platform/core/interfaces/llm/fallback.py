@@ -14,27 +14,6 @@ from agent_platform.core.schemas.message import Prompt
 __all__ = ["FallbackEntry", "FallbackLLMProvider"]
 
 
-def _all_failed(last_exc: Exception | None) -> ProviderError:
-    """Build the error raised when no entry of the chain could answer.
-
-    It keeps the last failure's `code`, `retryable` and `retry_after`, so the
-    caller still learns why (a rate limit, a timeout) instead of a generic
-    failure. With no failure to copy (every circuit is open) or a failure that
-    carries no contract, the chain is reported as unavailable.
-    """
-    message = "All providers in the fallback chain failed"
-    if isinstance(last_exc, PlatformError):
-        return ProviderError(
-            message,
-            code=last_exc.code,
-            retryable=last_exc.retryable,
-            retry_after=last_exc.retry_after,
-        )
-    return ProviderError(
-        message, code="provider_unavailable", retryable=last_exc is None
-    )
-
-
 @dataclass(frozen=True)
 class FallbackEntry:
     """One provider in a fallback chain, paired with the model it should be
@@ -155,3 +134,24 @@ class FallbackLLMProvider(BaseLLMProvider):
             circuit.record_success()
             return
         raise _all_failed(last_exc) from last_exc
+
+
+def _all_failed(last_exc: Exception | None) -> ProviderError:
+    """Build the error raised when no entry of the chain could answer.
+
+    It keeps the last failure's `code`, `retryable` and `retry_after`, so the
+    caller still learns why (a rate limit, a timeout) instead of a generic
+    failure. With no failure to copy (every circuit is open) or a failure that
+    carries no contract, the chain is reported as unavailable.
+    """
+    message = "All providers in the fallback chain failed"
+    if isinstance(last_exc, PlatformError):
+        return ProviderError(
+            message,
+            code=last_exc.code,
+            retryable=last_exc.retryable,
+            retry_after=last_exc.retry_after,
+        )
+    return ProviderError(
+        message, code="provider_unavailable", retryable=last_exc is None
+    )

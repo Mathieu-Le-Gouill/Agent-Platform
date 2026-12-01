@@ -42,40 +42,6 @@ DEFAULT_STT_TIMEOUT_SECONDS = 300.0
 _RAW_ENCODINGS = {DataType.FLOAT32: "linear32", DataType.INT16: "linear16"}
 
 
-def _stream_audio_params(chunk: AudioChunk) -> dict[str, Any]:
-    """Return the socket parameters that describe `chunk`'s audio.
-
-    Deepgram reads the header of containerized audio and must not be given an
-    encoding for it; headerless samples need `encoding` and `sample_rate`.
-    """
-    if chunk.format is AudioFormat.UNKNOWN:
-        raise ValidationError(
-            "Deepgram streaming needs the audio format of the first frame; "
-            "set AudioChunk.format, AudioFormat.PCM for headerless samples"
-        )
-    if chunk.format is not AudioFormat.PCM:
-        return {}
-    encoding = _RAW_ENCODINGS.get(chunk.dtype)
-    if encoding is None:
-        raise ValidationError(
-            f"Deepgram streaming has no encoding for raw {chunk.dtype} samples; "
-            "send float32 or int16 PCM, or a containerized format"
-        )
-    if chunk.channels != 1:
-        # Platform raw audio is planar (`AudioIO.from_tensor` writes [C, N]),
-        # and Deepgram's docs do not state the layout it expects for raw
-        # multi-channel audio, so only mono is sent.
-        raise ValidationError(
-            f"Deepgram streaming accepts mono raw audio only, got "
-            f"{chunk.channels} channels; downmix first or send a containerized format"
-        )
-    return {
-        "encoding": encoding,
-        "sample_rate": chunk.sample_rate,
-        "channels": chunk.channels,
-    }
-
-
 class DeepgramSTT(BaseSpeechToText[DeepgramConfig]):
     def __init__(
         self,
@@ -209,3 +175,37 @@ class DeepgramSTT(BaseSpeechToText[DeepgramConfig]):
                 await sender
 
         return _stream()
+
+
+def _stream_audio_params(chunk: AudioChunk) -> dict[str, Any]:
+    """Return the socket parameters that describe `chunk`'s audio.
+
+    Deepgram reads the header of containerized audio and must not be given an
+    encoding for it; headerless samples need `encoding` and `sample_rate`.
+    """
+    if chunk.format is AudioFormat.UNKNOWN:
+        raise ValidationError(
+            "Deepgram streaming needs the audio format of the first frame; "
+            "set AudioChunk.format, AudioFormat.PCM for headerless samples"
+        )
+    if chunk.format is not AudioFormat.PCM:
+        return {}
+    encoding = _RAW_ENCODINGS.get(chunk.dtype)
+    if encoding is None:
+        raise ValidationError(
+            f"Deepgram streaming has no encoding for raw {chunk.dtype} samples; "
+            "send float32 or int16 PCM, or a containerized format"
+        )
+    if chunk.channels != 1:
+        # Platform raw audio is planar (`AudioIO.from_tensor` writes [C, N]),
+        # and Deepgram's docs do not state the layout it expects for raw
+        # multi-channel audio, so only mono is sent.
+        raise ValidationError(
+            f"Deepgram streaming accepts mono raw audio only, got "
+            f"{chunk.channels} channels; downmix first or send a containerized format"
+        )
+    return {
+        "encoding": encoding,
+        "sample_rate": chunk.sample_rate,
+        "channels": chunk.channels,
+    }

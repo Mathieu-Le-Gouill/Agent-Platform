@@ -30,18 +30,6 @@ EXIT_RECOVERY_EXHAUSTED = "recovery_exhausted"
 EXIT_MAX_ITERATIONS = "max_iterations"
 
 
-def _tool_call_error(result: _ThinkActResult) -> str | None:
-    _, tool_messages = result
-    bad = [tm for tm in tool_messages if is_tool_validation_error(tm)]
-    if not bad:
-        return None
-    return "; ".join(tm.result.content for tm in bad)
-
-
-def _call_signature(call: ToolCall) -> tuple[str, str]:
-    return call.name, json.dumps(call.arguments, sort_keys=True, default=str)
-
-
 class _PreviousAttempt:
     """The tool calls of the attempt before the corrective retry.
 
@@ -155,32 +143,6 @@ class _LoopTrace:
             return
         self._finished = True
         self._run.exit_reason = exit_reason
-
-
-@contextmanager
-def _traced_loop(
-    agent_name: str, conversation_id: str | None, max_iterations: int
-) -> Iterator[_LoopTrace]:
-    with observe(
-        AgentRun(
-            agent_name=agent_name,
-            conversation_id=conversation_id,
-            max_iterations=max_iterations,
-        )
-    ) as run:
-        trace = _LoopTrace(run)
-        try:
-            yield trace
-        except AgentRecoveryExhausted:
-            # The agent's schema retry raised it inside an attempt: same exit
-            # reason as the tool-call retry the executor handles itself.
-            trace.finish(EXIT_RECOVERY_EXHAUSTED)
-            raise
-        except Exception as exc:
-            # An unexpected failure still ends the loop, and is worth counting
-            # as its own exit reason next to the deliberate ones.
-            trace.finish(type(exc).__qualname__)
-            raise
 
 
 class AgentExecutor:
@@ -397,3 +359,41 @@ class AgentExecutor:
                     return
 
             raise self._out_of_iterations(trace)
+
+
+def _tool_call_error(result: _ThinkActResult) -> str | None:
+    _, tool_messages = result
+    bad = [tm for tm in tool_messages if is_tool_validation_error(tm)]
+    if not bad:
+        return None
+    return "; ".join(tm.result.content for tm in bad)
+
+
+def _call_signature(call: ToolCall) -> tuple[str, str]:
+    return call.name, json.dumps(call.arguments, sort_keys=True, default=str)
+
+
+@contextmanager
+def _traced_loop(
+    agent_name: str, conversation_id: str | None, max_iterations: int
+) -> Iterator[_LoopTrace]:
+    with observe(
+        AgentRun(
+            agent_name=agent_name,
+            conversation_id=conversation_id,
+            max_iterations=max_iterations,
+        )
+    ) as run:
+        trace = _LoopTrace(run)
+        try:
+            yield trace
+        except AgentRecoveryExhausted:
+            # The agent's schema retry raised it inside an attempt: same exit
+            # reason as the tool-call retry the executor handles itself.
+            trace.finish(EXIT_RECOVERY_EXHAUSTED)
+            raise
+        except Exception as exc:
+            # An unexpected failure still ends the loop, and is worth counting
+            # as its own exit reason next to the deliberate ones.
+            trace.finish(type(exc).__qualname__)
+            raise
