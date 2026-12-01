@@ -15,6 +15,7 @@ core/
 ├── resilience.py     # CircuitBreaker (open/half-open/closed state machine), RateLimiter (token bucket)
 ├── middleware.py     # Middleware protocol + MiddlewarePipeline: generic pre/post hooks around a typed operation
 ├── persistence.py    # Checkpointer[StateT] protocol (save/load/delete) + InMemoryCheckpointer
+├── clock.py          # Clock protocol (now() -> tz-aware UTC datetime) + SystemClock; injected by the composition root or caller, never instantiated on a feature path below it
 ├── codec.py          # RecordCodec: versioned JSON envelope for stored records, base64 bytes, upgrade chain
 ├── token_usage.py    # TokenUsageAggregator: accumulates TokenUsage per string key
 ├── credentials.py    # Credentials (secrets only, e.g. api_key), ClientOptions (base_url/timeout/max_retries)
