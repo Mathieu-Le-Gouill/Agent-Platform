@@ -497,6 +497,74 @@ class TestExecutorUsageLimits:
         assert caught.value.usage.tokens.input_tokens == 110
         assert llm.vendor_calls == 1
 
+    async def test_a_guardrails_reply_that_crosses_a_limit_is_not_kept(self):
+        guard_llm = ScriptedLLM([usage_response("guardrail verdict")])
+
+        class _ModelGuardrail:
+            async def before(self, ctx):
+                return None
+
+            async def after(self, ctx, result):
+                await guard_llm.agenerate(Prompt.build(user="check"))
+                return result
+
+        agent = Agent(
+            name="guarded",
+            llm=ScriptedLLM([usage_response("answer")]),
+            guardrails=[_ModelGuardrail()],
+        )
+        ex = AgentExecutor(agent, usage_limits=UsageLimits(total_tokens_limit=20))
+        messages = [UserMessage(content="go")]
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            await ex.run_in_place(messages)
+
+        assert caught.value.last_message.text == "guardrail verdict"
+        assert caught.value.turn_message is None
+        assert [m.text for m in messages] == ["go"]
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_every_tool_call_that_runs_is_charged(self, streaming):
+        llm = ScriptedLLM([_tool_turn("a", "b"), usage_response("done")])
+        ex = AgentExecutor(_counting_agent(llm, _CountingTool()))
+
+        with usage_budget() as budget:
+            if streaming:
+                async for _ in ex.run_streaming("go"):
+                    pass
+            else:
+                await ex.run("go")
+
+        assert budget.usage.tool_calls == 2
+
+    async def test_a_call_reused_after_a_corrective_retry_is_not_charged_again(self):
+        llm = ScriptedLLM(
+            [
+                usage_response(
+                    tool_calls=[("a", "count", {}), ("b", "strict_weather", {})]
+                ),
+                usage_response(
+                    tool_calls=[
+                        ("c", "count", {}),
+                        ("d", "strict_weather", {"location": "Paris"}),
+                    ]
+                ),
+                usage_response("done"),
+            ]
+        )
+        tool = _CountingTool()
+        registry = ToolRegistry()
+        registry.register(tool)
+        registry.register(StrictWeatherTool())
+        ex = AgentExecutor(Agent(name="retrying", llm=llm, tool_registry=registry))
+
+        with usage_budget() as budget:
+            assert await ex.run("go") == "done"
+
+        assert tool.runs == 1
+        # Two calls in the first attempt, then only the retried strict_weather.
+        assert budget.usage.tool_calls == 3
+
     def test_a_cost_limit_needs_the_agents_estimator(self):
         with pytest.raises(ConfigError, match="needs a cost estimator"):
             AgentExecutor(

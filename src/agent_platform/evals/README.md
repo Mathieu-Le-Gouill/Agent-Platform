@@ -49,13 +49,14 @@ instead of a raw traceback.
 3. Pick one or more `Scorer`s.
 4. `EvalRunner(target, scorers).arun(dataset) -> EvalReport`.
 
-Each case runs in isolation: a scorer/target exception, a run or
-conversation `UsageLimitExceeded` included, is caught, logged,
+Each case runs in isolation: a scorer/target exception, a
+`UsageLimitExceeded` of the case's own scopes included (a run, a
+conversation, a budget the target opens), is caught, logged,
 and recorded as a failed `EvalResult` (`error` set, `passed=False`) rather
-than aborting the run. A `budget` usage limit is the exception: wrap
-`arun` in `usage_budget(UsageLimits(...))` to cap the whole eval run (target
-and LLM judges alike), and passing it cancels the running cases and raises
-`UsageLimitExceeded`. This follows the same pattern `ToolRegistry.call_and_wrap`
+than aborting the run. A limit of a scope bound around `arun` is the
+exception: wrap `arun` in `usage_budget(UsageLimits(...))` to cap the whole
+eval run (target and LLM judges alike), and passing it cancels the running
+cases and raises `UsageLimitExceeded`. This follows the same pattern `ToolRegistry.call_and_wrap`
 (`agents/tools/registry.py`) already uses for tool calls. Cases run
 concurrently, bounded by `EvalRunner(concurrency=...)`, and each is wrapped
 in an `_EvalCaseRun` observation (`core/observability`) tagged with

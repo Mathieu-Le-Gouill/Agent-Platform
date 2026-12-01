@@ -100,6 +100,10 @@ class UsageLimitExceeded(PlatformError):
     Every layer re-raises it unchanged, so a host catches this one type
     wherever the limit was hit. When a billed response crossed the limit, it is
     kept in `last_message` (and, for a non-streamed call, `last_response`).
+    `turn_message` is set only by the agent whose own model call crossed the
+    limit, so a reply from another call made during its turn (a guardrail's,
+    say) never joins the conversation as the agent's. `tally` is the scope
+    that raised it.
     """
 
     def __init__(
@@ -111,16 +115,19 @@ class UsageLimitExceeded(PlatformError):
         limit: float,
         usage: Usage,
         last_response: LLMResponse | None = None,
+        tally: UsageTally | None = None,
     ) -> None:
         super().__init__(message, code="usage_limit_exceeded")
         self.scope = scope
         self.limit_name = limit_name
         self.limit = limit
         self.usage = usage
+        self.tally = tally
         self.last_response = last_response
         self.last_message: AssistantMessage | None = (
             last_response.message if last_response is not None else None
         )
+        self.turn_message: AssistantMessage | None = None
 
 
 class UnpricedModelError(ConfigError):
@@ -187,6 +194,7 @@ class UsageTally:
             limit=limit,
             usage=self._usage,
             last_response=last_response,
+            tally=self,
         )
 
     def _price(self, model: str | None, tokens: TokenUsage) -> float | None:

@@ -493,8 +493,13 @@ class NativeLLMProvider(
             return
         try:
             record_llm_usage(usage, model=self._model_name(config))
-        except UsageLimitExceeded:
-            pass
+        except UsageLimitExceeded as exc:
+            # Recorded all the same; the next request is refused.
+            _logger.info(
+                "An unfinished %s stream passed a usage limit: %s",
+                self._provider_name,
+                exc,
+            )
 
     @abstractmethod
     def _stream(

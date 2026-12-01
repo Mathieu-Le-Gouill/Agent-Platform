@@ -11,13 +11,19 @@ from agent_platform.core.interfaces.llm.fallback import (
 )
 from agent_platform.core.resilience import CircuitState, RateLimiter
 from agent_platform.core.schemas.message import Prompt
-from agent_platform.core.usage import UnpricedModelError, Usage, UsageLimitExceeded
+from agent_platform.core.usage import (
+    UnpricedModelError,
+    Usage,
+    UsageLimitExceeded,
+    usage_budget,
+)
 from agent_platform.integrations.llm.openai.provider import OpenAILLM
 from tests.helpers import (
     make_fake_llm_response,
     make_fake_stream,
     make_text_stream_chunks,
 )
+from tests.helpers.usage import ScriptedLLM, usage_response
 
 
 def _mock_provider() -> MagicMock:
@@ -46,6 +52,25 @@ def caller_error(request) -> PlatformError:
             "limit", scope="run", limit_name="request_limit", limit=1, usage=Usage()
         )
     return UnpricedModelError("model-a", "run")
+
+
+class TestUsageThroughTheChain:
+    async def test_only_the_entry_that_answered_is_counted_once(self, prompt):
+        primary = ScriptedLLM([ConnectionError("down")])
+        secondary = ScriptedLLM([usage_response("from secondary")])
+        chain = FallbackLLMProvider(
+            [
+                FallbackEntry(provider=primary, model="model-a"),
+                FallbackEntry(provider=secondary, model="model-b"),
+            ]
+        )
+
+        with usage_budget() as budget:
+            response = await chain.agenerate(prompt)
+
+        assert response.message.text == "from secondary"
+        assert budget.usage.requests == 1
+        assert budget.usage.tokens.total_tokens == 15
 
 
 class TestCallerErrorIsNotFallenThrough:

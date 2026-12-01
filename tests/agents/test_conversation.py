@@ -709,20 +709,21 @@ class TestConversationUsageLimits:
 
         assert agent.usage == _usage(40, 10, requests=2)
 
-    def test_a_fork_keeps_the_limits(self):
-        limits = UsageLimits(request_limit=3)
+    @pytest.mark.parametrize("which", ["usage_limits", "conversation_usage_limits"])
+    async def test_a_fork_keeps_the_limits(self, which):
+        llm = ScriptedLLM([usage_response("never")])
         agent = ConversationAgent(
-            name="conv",
-            llm=ScriptedLLM([]),
-            usage_limits=limits,
-            conversation_usage_limits=limits,
+            name="conv", llm=llm, **{which: UsageLimits(request_limit=0)}
         )
 
         fork = agent.with_conversation(uuid4())
 
-        assert fork._executor.usage_limits == limits
-        assert fork._usage.limits == limits
         assert fork.usage == Usage()
+        with pytest.raises(UsageLimitExceeded) as caught:
+            await fork.chat("Hi")
+        expected_scope = "run" if which == "usage_limits" else "conversation"
+        assert caught.value.scope == expected_scope
+        assert llm.vendor_calls == 0
 
 
 class TestConversationSaveFailure:

@@ -1,3 +1,4 @@
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -28,7 +29,7 @@ from agent_platform.core.schemas.message import (
     UserMessage,
 )
 from agent_platform.core.schemas.token import TokenUsage
-from agent_platform.core.usage import Usage, usage_budget
+from agent_platform.core.usage import Usage, UsageLimits, usage_budget
 from agent_platform.integrations.credentials import GoogleCredentials
 from agent_platform.integrations.llm.google.config import GoogleGenerationConfig
 from agent_platform.integrations.llm.google.mappers import (
@@ -544,6 +545,60 @@ class TestGoogleLLMStream:
         assert budget.usage == Usage(
             tokens=TokenUsage(input_tokens=50, output_tokens=1), requests=1
         )
+
+    async def test_an_early_close_past_a_limit_records_and_logs_without_raising(
+        self, mocker, caplog
+    ):
+        caplog.set_level(logging.INFO, logger="agent_platform.integrations.llm._base")
+        mock_client_cls = mocker.patch(
+            "agent_platform.integrations.llm.google.provider.genai.Client"
+        )
+
+        async def _gen():
+            yield _response(
+                [_part(text="Hello")],
+                prompt_tokens=50,
+                candidates_tokens=1,
+                finish_reason=None,
+            )
+            yield _response([_part(text=" World")], prompt_tokens=50)
+
+        mock_client_cls.return_value.aio.models.generate_content_stream = AsyncMock(
+            return_value=_gen()
+        )
+        provider = GoogleLLM(_creds(), model="gemini-2.5-flash")
+
+        with usage_budget(UsageLimits(total_tokens_limit=10)) as budget:
+            chunks = provider.stream(Prompt(messages=[UserMessage(content="Hi")]))
+            await anext(chunks)
+            await chunks.aclose()
+
+        assert budget.usage.tokens.total_tokens == 51
+        assert "An unfinished google stream passed a usage limit" in caplog.text
+
+    async def test_a_stream_failing_before_any_usage_records_nothing(
+        self, mocker, no_retry_sleep
+    ):
+        mock_client_cls = mocker.patch(
+            "agent_platform.integrations.llm.google.provider.genai.Client"
+        )
+
+        async def _gen():
+            raise ConnectionError("dropped")
+            yield  # pragma: no cover - makes this an async generator
+
+        mock_client_cls.return_value.aio.models.generate_content_stream = AsyncMock(
+            return_value=_gen()
+        )
+        provider = GoogleLLM(_creds(), model="gemini-2.5-flash")
+
+        with usage_budget() as budget, pytest.raises(ProviderError):
+            async for _ in provider.stream(
+                Prompt(messages=[UserMessage(content="Hi")])
+            ):
+                pass
+
+        assert budget.usage == Usage()
 
     async def test_a_finished_stream_records_its_usage_once(self, mocker):
         mock_client_cls = mocker.patch(

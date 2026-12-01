@@ -175,17 +175,18 @@ def _tracking(tally: UsageTally | None) -> Iterator[None]:
 
 @contextmanager
 def _keeping_limited_response(messages: list[Message]) -> Iterator[None]:
-    """Keep in `messages` the billed response that crossed a usage limit.
+    """Keep in `messages` the agent's own billed response that crossed a usage limit.
 
-    A final answer survives in the turn; one that asked for tool calls is
-    dropped by `ConversationAgent`, since a provider rejects a call without a
-    result.
+    Only `turn_message` counts: a reply from another model call of the turn
+    (a guardrail's) is not the agent's. A final answer survives in the turn;
+    one that asked for tool calls is dropped by `ConversationAgent`, since a
+    provider rejects a call without a result.
     """
     try:
         yield
     except UsageLimitExceeded as exc:
-        if exc.last_message is not None:
-            messages.append(exc.last_message)
+        if exc.turn_message is not None:
+            messages.append(exc.turn_message)
         raise
 
 

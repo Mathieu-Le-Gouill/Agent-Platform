@@ -164,6 +164,7 @@ class Agent:
         except UsageLimitExceeded as exc:
             if exc.last_response is not None:
                 self._record_usage(exc.last_response.usage)
+            exc.turn_message = exc.last_message
             raise
         except Exception as exc:
             raise self._think_error(exc) from exc
@@ -233,6 +234,7 @@ class Agent:
             # Raised after the whole billed response was streamed: keep it.
             if exc.last_message is None and (deltas or tool_call_deltas):
                 exc.last_message = assembled()
+            exc.turn_message = exc.last_message
             raise
         return assembled(), deltas
 

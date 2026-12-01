@@ -856,6 +856,42 @@ class TestAnthropicLLMStream:
         ]
         assert results[-1].finish_reason == FinishReason.LENGTH
 
+    async def test_a_stream_closed_early_records_the_usage_billed_so_far(self, mocker):
+        mock_anthropic = mocker.patch(
+            "agent_platform.integrations.llm.anthropic.provider.AsyncAnthropic"
+        )
+
+        async def _gen():
+            yield SimpleNamespace(
+                type="message_start",
+                message=SimpleNamespace(
+                    usage=SimpleNamespace(input_tokens=50, output_tokens=1)
+                ),
+            )
+            yield SimpleNamespace(
+                type="content_block_delta",
+                delta=SimpleNamespace(type="text_delta", text="Hello"),
+            )
+            yield SimpleNamespace(
+                type="message_delta",
+                delta=SimpleNamespace(stop_reason="end_turn"),
+                usage=SimpleNamespace(input_tokens=None, output_tokens=10),
+            )
+
+        mock_anthropic.return_value.messages.create = AsyncMock(return_value=_gen())
+        provider = AnthropicLLM(_creds())
+        config = AnthropicGenerationConfig(model="claude-sonnet-4-6")
+
+        with usage_budget() as budget:
+            chunks = provider.stream(
+                Prompt(messages=[UserMessage(content="Hi")]), config=config
+            )
+            assert (await anext(chunks)).delta == "Hello"
+            await chunks.aclose()
+
+        assert budget.usage.requests == 1
+        assert budget.usage.tokens == TokenUsage(input_tokens=50, output_tokens=1)
+
     async def test_stream_takes_cumulative_counts_from_the_last_message_delta(
         self, mocker
     ):
