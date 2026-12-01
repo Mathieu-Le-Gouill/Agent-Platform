@@ -24,6 +24,18 @@ _Avoid_: Flow, chain, workflow
 The `"<provider>:<model>"` text that names both which Provider to use and which of its models to bind.
 _Avoid_: Model id, model name (for the combined form)
 
+**Pinned Model**:
+An exact model version, with its training cut-off and release date, that an LLM call is restricted to.
+_Avoid_: Model alias
+
+**Call Record**:
+The hashed request and response of one LLM call, kept so the call can be audited or replayed.
+_Avoid_: Trace, log entry
+
+**Replay**:
+Answering an LLM call from its Call Record without calling a model.
+_Avoid_: Cache, mock
+
 **LLM Task**:
 One prompt paired with the type of answer it must return, runnable on any LLM Provider.
 _Avoid_: Classifier, chain, prompt template
