@@ -111,6 +111,10 @@ moderation-openai = ["openai>=2.48"]
 # `moderation-local` (keyword-rule fallback) needs no extra: pure stdlib.
 moderation = ["agent_platform[moderation-openai]"]
 
+# --- Web Search ---
+web-search-tavily = ["httpx"]
+web-search = ["agent_platform[web-search-tavily]"]
+
 # --- API ---
 api = ["fastapi~=0.121", "uvicorn[standard]~=0.34"]
 
@@ -147,7 +151,7 @@ tools-mcp = ["mcp>=2.0,<3"]
 
 # --- Everything (parity with the old monolithic install) ---
 all = [
-    "agent_platform[llm,embeddings,vector-store,reranking,stt,translation,ocr,vad,image,clustering,classification-transformers,moderation,chunking,loader-av,loader-soundfile,dataset,evals,tools-mcp,api,tracing]",
+    "agent_platform[llm,embeddings,vector-store,reranking,stt,translation,ocr,vad,image,clustering,classification-transformers,moderation,web-search,chunking,loader-av,loader-soundfile,dataset,evals,tools-mcp,api,tracing]",
 ]
 
 dev = [

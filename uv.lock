@@ -343,6 +343,12 @@ vector-store-qdrant = [
 vector-store-weaviate = [
     { name = "weaviate-client" },
 ]
+web-search = [
+    { name = "httpx" },
+]
+web-search-tavily = [
+    { name = "httpx" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -353,7 +359,7 @@ requires-dist = [
     { name = "agent-platform", extras = ["dataset-huggingface"], marker = "extra == 'evals'" },
     { name = "agent-platform", extras = ["embeddings-openai", "embeddings-mistral", "embeddings-ollama", "embeddings-huggingface", "embeddings-google"], marker = "extra == 'embeddings'" },
     { name = "agent-platform", extras = ["image-dalle", "image-stable-diffusion"], marker = "extra == 'image'" },
-    { name = "agent-platform", extras = ["llm", "embeddings", "vector-store", "reranking", "stt", "translation", "ocr", "vad", "image", "clustering", "classification-transformers", "moderation", "chunking", "loader-av", "loader-soundfile", "dataset", "evals", "tools-mcp", "api", "tracing"], marker = "extra == 'all'" },
+    { name = "agent-platform", extras = ["llm", "embeddings", "vector-store", "reranking", "stt", "translation", "ocr", "vad", "image", "clustering", "classification-transformers", "moderation", "web-search", "chunking", "loader-av", "loader-soundfile", "dataset", "evals", "tools-mcp", "api", "tracing"], marker = "extra == 'all'" },
     { name = "agent-platform", extras = ["llm-openai", "llm-anthropic", "llm-mistral", "llm-ollama", "llm-huggingface", "llm-google"], marker = "extra == 'llm'" },
     { name = "agent-platform", extras = ["moderation-openai"], marker = "extra == 'moderation'" },
     { name = "agent-platform", extras = ["ocr-tesseract", "ocr-google-vision", "ocr-aws-textract", "ocr-mistral"], marker = "extra == 'ocr'" },
@@ -362,6 +368,7 @@ requires-dist = [
     { name = "agent-platform", extras = ["translation-deepl", "translation-google", "translation-azure"], marker = "extra == 'translation'" },
     { name = "agent-platform", extras = ["vad-silero", "vad-webrtc", "vad-pvcobra", "vad-ten"], marker = "extra == 'vad'" },
     { name = "agent-platform", extras = ["vector-store-chroma", "vector-store-faiss", "vector-store-pinecone", "vector-store-qdrant", "vector-store-weaviate"], marker = "extra == 'vector-store'" },
+    { name = "agent-platform", extras = ["web-search-tavily"], marker = "extra == 'web-search'" },
     { name = "anthropic", marker = "extra == 'llm-anthropic'", specifier = ">=0.116" },
     { name = "av", marker = "extra == 'loader-av'" },
     { name = "azure-ai-translation-text", marker = "extra == 'translation-azure'" },
@@ -383,6 +390,7 @@ requires-dist = [
     { name = "hdbscan", marker = "extra == 'clustering-hdbscan'" },
     { name = "httpx", marker = "extra == 'dev'" },
     { name = "httpx", marker = "extra == 'reranking-jina'" },
+    { name = "httpx", marker = "extra == 'web-search-tavily'" },
     { name = "huggingface-hub", marker = "extra == 'embeddings-huggingface'", specifier = ">=1.24" },
     { name = "huggingface-hub", marker = "extra == 'llm-huggingface'", specifier = ">=1.24" },
     { name = "import-linter", marker = "extra == 'dev'" },
@@ -434,7 +442,7 @@ requires-dist = [
     { name = "webrtcvad", marker = "extra == 'vad-webrtc'" },
     { name = "whisperx", marker = "extra == 'stt-whisperx'" },
 ]
-provides-extras = ["llm-openai", "llm-anthropic", "llm-mistral", "llm-ollama", "llm-huggingface", "llm-google", "llm", "embeddings-openai", "embeddings-mistral", "embeddings-ollama", "embeddings-huggingface", "embeddings-google", "embeddings", "vector-store-chroma", "vector-store-faiss", "vector-store-pinecone", "vector-store-qdrant", "vector-store-weaviate", "vector-store", "reranking-cohere", "reranking-jina", "reranking-huggingface", "reranking-flashrank", "reranking-voyage", "reranking", "stt-whisperx", "stt-faster-whisper", "stt-deepgram", "stt-openai", "stt", "translation-deepl", "translation-google", "translation-azure", "translation", "ocr-tesseract", "ocr-google-vision", "ocr-aws-textract", "ocr-mistral", "ocr", "vad-silero", "vad-webrtc", "vad-pvcobra", "vad-ten", "vad", "image-dalle", "image-stable-diffusion", "image", "clustering-hdbscan", "clustering-kmeans", "clustering", "classification-transformers", "moderation-openai", "moderation", "api", "tracing", "chunking-recursive", "chunking-html", "chunking-latex", "chunking-markdown", "chunking-pdf", "chunking", "loader-av", "loader-soundfile", "dataset-huggingface", "dataset", "evals", "tools-mcp", "all", "dev"]
+provides-extras = ["llm-openai", "llm-anthropic", "llm-mistral", "llm-ollama", "llm-huggingface", "llm-google", "llm", "embeddings-openai", "embeddings-mistral", "embeddings-ollama", "embeddings-huggingface", "embeddings-google", "embeddings", "vector-store-chroma", "vector-store-faiss", "vector-store-pinecone", "vector-store-qdrant", "vector-store-weaviate", "vector-store", "reranking-cohere", "reranking-jina", "reranking-huggingface", "reranking-flashrank", "reranking-voyage", "reranking", "stt-whisperx", "stt-faster-whisper", "stt-deepgram", "stt-openai", "stt", "translation-deepl", "translation-google", "translation-azure", "translation", "ocr-tesseract", "ocr-google-vision", "ocr-aws-textract", "ocr-mistral", "ocr", "vad-silero", "vad-webrtc", "vad-pvcobra", "vad-ten", "vad", "image-dalle", "image-stable-diffusion", "image", "clustering-hdbscan", "clustering-kmeans", "clustering", "classification-transformers", "moderation-openai", "moderation", "web-search-tavily", "web-search", "api", "tracing", "chunking-recursive", "chunking-html", "chunking-latex", "chunking-markdown", "chunking-pdf", "chunking", "loader-av", "loader-soundfile", "dataset-huggingface", "dataset", "evals", "tools-mcp", "all", "dev"]
 
 [[package]]
 name = "aiofiles"

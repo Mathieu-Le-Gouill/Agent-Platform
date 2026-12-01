@@ -40,6 +40,10 @@ _Avoid_: Trace, log entry
 Answering an LLM call from its Call Record without calling a model.
 _Avoid_: Cache, mock
 
+**Clock**:
+The injected source of "now" (`core/clock.py`), so a caller can fix the time for a replay or a backtest.
+_Avoid_: Timer, time provider
+
 **LLM Task**:
 One prompt paired with the type of answer it must return, runnable on any LLM Provider.
 _Avoid_: Classifier, chain, prompt template
@@ -105,6 +109,10 @@ _Avoid_: Function, action, plugin, skill
 **Tool Call**:
 One request by the model to run a Tool with given arguments, identified by a call id.
 _Avoid_: Function call, invocation
+
+**Web Search Result**:
+One dated hit from a web search: url, title, snippet, the publication time when the source states it, and when it was retrieved.
+_Avoid_: Hit, page, document (Document is a different term)
 
 **Remote Tool**:
 A Tool served by an external MCP server rather than implemented in-process.

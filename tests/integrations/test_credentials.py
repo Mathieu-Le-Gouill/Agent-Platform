@@ -124,6 +124,14 @@ class TestJinaCredentials:
         assert isinstance(creds, Credentials)
 
 
+class TestTavilyCredentials:
+    def test_reads_the_api_key_from_the_environment(self, monkeypatch):
+        from agent_platform.integrations.credentials import TavilyCredentials
+
+        monkeypatch.setenv("TAVILY_API_KEY", "tvly-env")
+        assert TavilyCredentials().api_key.get_secret_value() == "tvly-env"
+
+
 class TestQdrantCredentials:
     def test_can_be_instantiated(self):
         creds = QdrantCredentials()

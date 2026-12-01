@@ -64,6 +64,7 @@ from agent_platform.core.schemas.score import Score, ScoreKind
 from agent_platform.core.schemas.span import SampleSpan, TimeSpan
 from agent_platform.core.schemas.token import TokenUsage
 from agent_platform.core.schemas.vector import SparseVector
+from agent_platform.core.schemas.web_search import WebSearchQuery, WebSearchResult
 
 
 @functools.lru_cache(maxsize=128)
@@ -128,5 +129,7 @@ __all__ = [
     "ClassificationResponse",
     "SparseVector",
     "MCPToolSpec",
+    "WebSearchQuery",
+    "WebSearchResult",
     "model_schema",
 ]

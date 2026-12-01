@@ -43,6 +43,11 @@ core/
 │   ├── image_generation/
 │   ├── dataset/
 │   ├── moderation/
+│   ├── web_search/   # BaseWebSearchProvider: search()/asearch() are concrete template methods over
+│   │                   #   abstract _search()/_asearch(); the base applies the `published_before`
+│   │                   #   filter (drops undated results, fail closed) and the `max_results` cut, so
+│   │                   #   no provider can skip them. The filter trusts the date the source states,
+│   │                   #   not the content (edited or backdated pages pass). Schemas: `schemas/web_search.py`
 │   ├── tracing/      # BaseTracer + Span protocol + NoOpTracer default (see below),
 │   │                   #   the one domain whose "no provider installed" case is a
 │   │                   #   usable implementation rather than an error
@@ -64,6 +69,7 @@ core/
     ├── bounding_box.py
     ├── dimensions.py
     ├── vector.py     # SparseVector
+    ├── web_search.py # WebSearchQuery (tz-aware `published_before`), WebSearchResult (`published_at` only when the source states it, `retrieved_at` from the injected Clock)
     └── enums.py
 ```
 
@@ -92,7 +98,7 @@ Hash scheme v1 is a stored format: callers keep Call Records and replay them acr
 
 `interfaces/llm/tool_spec.py` holds `ToolSpec`, the read-only `Protocol` (`name`, `description`, `input_schema`) that the `tools: Sequence[ToolSpec] | None` parameter of `BaseLLMProvider` takes: all an adapter needs to declare a tool to the model. `agents/tools/base.py::Tool` satisfies it structurally, so neither `core/` nor `integrations/` imports `agents/`, not even under `TYPE_CHECKING` (import-linter counts those imports, `exclude_type_checking_imports = false`).
 
-An interface ABC **never imports from any layer above `core/`** (`integrations/` through `evals/`). It may only use `core/schemas/`, `core/config.py`, `core/errors.py`, and `core/credentials.py`. Every domain's `config.py` defines a `<Domain>Config` that extends `core/config.py`'s `ProviderConfig`, the shared base for all provider configs. Domains whose providers are parameterized by a model id (llm, embeddings, reranking, speech, image_generation) extend `ModelConfig` instead, which adds `model: str` on top of `ProviderConfig`; domains without a model concept extend `ProviderConfig` directly (loader, chunking, clustering, vad, classification, dataset) or through `RequestOptions` when they are network-bound (ocr, translation, vector_store, moderation, mcp). Model-backed domains mix in `RequestOptions` as well.
+An interface ABC **never imports from any layer above `core/`** (`integrations/` through `evals/`). It may only use `core/schemas/`, `core/config.py`, `core/errors.py`, and `core/credentials.py`. Every domain's `config.py` defines a `<Domain>Config` that extends `core/config.py`'s `ProviderConfig`, the shared base for all provider configs. Domains whose providers are parameterized by a model id (llm, embeddings, reranking, speech, image_generation) extend `ModelConfig` instead, which adds `model: str` on top of `ProviderConfig`; domains without a model concept extend `ProviderConfig` directly (loader, chunking, clustering, vad, classification, dataset) or through `RequestOptions` when they are network-bound (ocr, translation, vector_store, moderation, web_search, mcp). Model-backed domains mix in `RequestOptions` as well.
 
 **Where a field belongs:** put it on the shared `<Domain>Config` only if almost every provider in the domain actually uses it. If just one or two do, it belongs on that provider's own `config.py` instead (e.g. `max_samples` lives on `SileroVadConfig`, not `VADConfig`, since only Silero needs it). Fields no provider uses get deleted, not kept around. One exception: a field a cross-cutting caller sets regardless of backend (`OCRConfig.min_confidence`) can stay on the shared config even if a specific provider ignores it. `GenerationConfig.reasoning_effort` and `parallel_tool_calls` use this exception: callers set them whatever the provider, and a provider without the control warns and skips the field.
 

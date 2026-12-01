@@ -1,5 +1,5 @@
-"""The retry rule of every remote embeddings, moderation, reranking, OCR and
-speech-to-text provider, seen through its public method.
+"""The retry rule of every remote embeddings, moderation, reranking, OCR,
+speech-to-text and web search provider, seen through its public method.
 
 A 503 or a connection error costs 3 calls, a 400 costs 1 and raises a
 non-retryable `ProviderError` that names the operation. Each case raises its
@@ -11,6 +11,7 @@ one of the SDKs it needs is missing.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -34,6 +35,7 @@ from agent_platform.integrations.credentials import (
     MistralCredentials,
     OllamaCredentials,
     OpenAICredentials,
+    TavilyCredentials,
     VoyageCredentials,
 )
 from tests.helpers.retry_rule import (
@@ -54,6 +56,7 @@ _MODERATION = "Moderation request failed"
 _RERANKING = "Reranking failed"
 _OCR = "OCR extraction failed"
 _STT = "Speech-to-text failed"
+_WEB_SEARCH = "Web search failed"
 
 _PROVIDER_MODULE = "agent_platform.integrations"
 
@@ -295,6 +298,23 @@ async def _rerank_jina(_: Path) -> object:
     return await provider.arerank("q", _chunks())
 
 
+async def _search_tavily(_: Path) -> object:
+    from agent_platform.core.schemas import WebSearchQuery
+    from agent_platform.integrations.web_search.tavily.provider import (
+        TavilyWebSearch,
+    )
+
+    provider = TavilyWebSearch(
+        TavilyCredentials(api_key=SecretStr("t-key")), clock=_FixedClock()
+    )
+    return await provider.asearch(WebSearchQuery(query="q"))
+
+
+class _FixedClock:
+    def now(self) -> datetime:
+        return datetime(2025, 1, 1, tzinfo=UTC)
+
+
 async def _ocr_textract(path: Path) -> object:
     from agent_platform.integrations.ocr.aws_textract.provider import AWSTextractOCR
 
@@ -409,6 +429,14 @@ CASES = {
         (),
         _patch_attribute("httpx.AsyncClient.post", AsyncMock),
         _rerank_jina,
+        _httpx_status,
+        httpx_connection,
+    ),
+    "tavily-web-search": Case(
+        _WEB_SEARCH,
+        (),
+        _patch_attribute("httpx.AsyncClient.post", AsyncMock),
+        _search_tavily,
         _httpx_status,
         httpx_connection,
     ),
