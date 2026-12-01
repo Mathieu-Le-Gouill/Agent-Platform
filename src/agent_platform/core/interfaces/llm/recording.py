@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator, Sequence
 from agent_platform.core.errors import ConfigError
 from agent_platform.core.interfaces.llm.base import BaseLLMProvider
 from agent_platform.core.interfaces.llm.config import GenerationConfig
+from agent_platform.core.interfaces.llm.errors import LLMServedModelMismatchError
 from agent_platform.core.interfaces.llm.provenance import (
     CallRecord,
     CallRecorder,
@@ -26,7 +27,8 @@ class RecordingLLMProvider(BaseLLMProvider):
     call to `recorder` before returning it.
 
     Fails closed: a recorder error propagates and the response is not
-    returned. A failed inner call records nothing. Streaming is refused,
+    returned. A failed inner call records nothing, and neither does a response
+    whose served model differs from the pin (`LLMServedModelMismatchError`). Streaming is refused,
     since a partial stream has no single response to hash.
     """
 
@@ -45,6 +47,7 @@ class RecordingLLMProvider(BaseLLMProvider):
     ) -> LLMResponse:
         resolved = resolve_pinned_config(config, self._pinned)
         response = self._inner.generate(prompt, resolved, tools)
+        self._check_served_model(response)
         self._recorder.record(self._record(prompt, resolved, tools, response))
         return response
 
@@ -56,6 +59,7 @@ class RecordingLLMProvider(BaseLLMProvider):
     ) -> LLMResponse:
         resolved = resolve_pinned_config(config, self._pinned)
         response = await self._inner.agenerate(prompt, resolved, tools)
+        self._check_served_model(response)
         await self._recorder.arecord(self._record(prompt, resolved, tools, response))
         return response
 
@@ -68,6 +72,13 @@ class RecordingLLMProvider(BaseLLMProvider):
         raise ConfigError(
             "RecordingLLMProvider: streaming is not recorded; use agenerate"
         )
+
+    def _check_served_model(self, response: LLMResponse) -> None:
+        if response.model != self._pinned.version:
+            raise LLMServedModelMismatchError(
+                f"served model {response.model!r} differs from pinned "
+                f"{self._pinned.version!r}"
+            )
 
     def _record(
         self,

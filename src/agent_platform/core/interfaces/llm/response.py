@@ -46,4 +46,5 @@ class StreamChunk(BaseModel, frozen=True):
     delta: str
     finish_reason: FinishReason = FinishReason.STOP
     usage: TokenUsage | None = None
+    model: str | None = None
     tool_call_deltas: list[ToolCallDelta] = Field(default_factory=list)

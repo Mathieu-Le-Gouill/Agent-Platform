@@ -59,13 +59,16 @@ def _stream_event(
     usage: SimpleNamespace | None = None,
     *,
     choices: bool = True,
+    model: str | None = None,
 ) -> SimpleNamespace:
     choice = SimpleNamespace(
         delta=SimpleNamespace(content=content, tool_calls=tool_calls),
         finish_reason=finish_reason,
     )
     return SimpleNamespace(
-        data=SimpleNamespace(choices=[choice] if choices else [], usage=usage)
+        data=SimpleNamespace(
+            choices=[choice] if choices else [], usage=usage, model=model
+        )
     )
 
 
@@ -76,9 +79,11 @@ def _response(
     completion_tokens: int = 0,
     finish_reason: str | None = "stop",
     id: str = "resp-1",
+    model: str | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         id=id,
+        model=model,
         choices=[
             SimpleNamespace(
                 message=SimpleNamespace(content=content, tool_calls=tool_calls),
@@ -297,6 +302,17 @@ class TestToNativeParams:
 
 
 class TestFromNative:
+    def test_model_is_the_one_the_vendor_served(self):
+        response = _response("Hi", model="mistral-medium-2508")
+        result = _from_native_response(response, model="mistral-medium-latest")
+        assert result.model == "mistral-medium-2508"
+
+    @pytest.mark.parametrize("served", [None, ""])
+    def test_model_falls_back_to_requested_without_a_served_id(self, served):
+        response = _response("Hi", model=served)
+        result = _from_native_response(response, model="mistral-medium-latest")
+        assert result.model == "mistral-medium-latest"
+
     def test_simple_message(self):
         response = _response("Hello world", prompt_tokens=1, completion_tokens=2)
         result = _from_native_response(response, model="mistral-medium-latest")
@@ -566,6 +582,34 @@ class TestMistralLLMGenerate:
 
 
 class TestMistralLLMStream:
+    async def _stream_models(self, mocker, served: list[str | None]):
+        mock_mistral = mocker.patch(
+            "agent_platform.integrations.llm.mistral.provider.Mistral"
+        )
+        mock_client = MagicMock()
+        mock_mistral.return_value = mock_client
+        events = [_stream_event(content="x", model=m) for m in served]
+
+        async def _gen():
+            for event in events:
+                yield event
+
+        mock_client.chat.stream_async = AsyncMock(return_value=_gen())
+        provider = MistralLLM(_creds())
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+        config = MistralGenerationConfig(model="mistral-medium-latest")
+        return [c.model async for c in provider.stream(prompt, config=config)]
+
+    async def test_the_final_chunk_alone_carries_the_first_served_model(self, mocker):
+        models = await self._stream_models(mocker, [None, "mistral-medium-2508", "x"])
+
+        assert models == [None, None, None, "mistral-medium-2508"]
+
+    async def test_the_final_chunk_falls_back_to_the_requested_model(self, mocker):
+        models = await self._stream_models(mocker, [None, ""])
+
+        assert models == [None, None, "mistral-medium-latest"]
+
     async def test_stream_yields_text_and_usage(self, mocker):
         mock_mistral = mocker.patch(
             "agent_platform.integrations.llm.mistral.provider.Mistral"

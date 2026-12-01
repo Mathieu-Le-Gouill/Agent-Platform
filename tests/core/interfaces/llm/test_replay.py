@@ -11,6 +11,7 @@ from agent_platform.core.interfaces.llm.provenance import (
     InMemoryCallRecords,
     PinnedModel,
     request_hash,
+    response_hash,
 )
 from agent_platform.core.interfaces.llm.recording import RecordingLLMProvider
 from agent_platform.core.interfaces.llm.replay import ReplayLLMProvider
@@ -26,8 +27,11 @@ PINNED = PinnedModel(
 
 def _recorded(records: InMemoryCallRecords) -> None:
     inner = MagicMock()
-    inner.generate.return_value = make_fake_llm_response("answer")
-    inner.agenerate = AsyncMock(return_value=make_fake_llm_response("answer"))
+    served = make_fake_llm_response("answer").model_copy(
+        update={"model": PINNED.version}
+    )
+    inner.generate.return_value = served
+    inner.agenerate = AsyncMock(return_value=served)
     llm = RecordingLLMProvider(inner, PINNED, records)
     llm.generate(Prompt.build(system="s", user="hi"))
 
@@ -57,7 +61,7 @@ class TestReplay:
         response = replay.generate(Prompt.build(system="s", user="hi"))
 
         assert response.message.text == "answer"
-        assert response.model == "test-model"
+        assert response.model == PINNED.version
 
     async def test_async_replay(self, records):
         replay = ReplayLLMProvider(records, PINNED)
@@ -155,6 +159,25 @@ class TestReplay:
 
         with pytest.raises(LLMReplayMissError, match="pinned"):
             replay.generate(Prompt.build(system="s", user="hi"))
+
+    def test_record_served_model_differing_from_pin_raises(self, records):
+        record = _stored(records)
+        other = record.response.model_copy(update={"model": "model-2025-02-02"})
+        mismatched = CallRecord(
+            pinned=record.pinned,
+            request_hash=record.request_hash,
+            request=record.request,
+            response_hash=response_hash(other),
+            response=other,
+        )
+        replay = ReplayLLMProvider(InMemoryCallRecords([mismatched]), PINNED)
+
+        with pytest.raises(LLMReplayMissError) as exc:
+            replay.generate(Prompt.build(system="s", user="hi"))
+
+        assert exc.value.retryable is False
+        assert "model-2025-02-02" in str(exc.value)
+        assert PINNED.version in str(exc.value)
 
     def test_stream_refused(self, records):
         replay = ReplayLLMProvider(records, PINNED)

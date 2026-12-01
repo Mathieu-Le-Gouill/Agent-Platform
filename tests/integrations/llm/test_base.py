@@ -24,7 +24,10 @@ from agent_platform.core.interfaces.llm.errors import (
     LLMTimeoutError,
 )
 from agent_platform.core.interfaces.llm.response import LLMResponse, StreamChunk
+from agent_platform.core.observability.observations import LLMCall
+from agent_platform.core.schemas.enums import FinishReason
 from agent_platform.core.schemas.message import Prompt, UserMessage
+from agent_platform.core.schemas.token import TokenUsage
 from agent_platform.integrations.credentials import (
     AnthropicCredentials,
     GoogleCredentials,
@@ -599,6 +602,19 @@ class TestBaseConfigOnEveryProvider:
         provider = _load(module_name, class_name)(credentials)
 
         assert provider.missing_api_key_env() is None
+
+
+class TestEndStream:
+    def test_the_last_chunk_and_the_observation_carry_the_served_model(self):
+        call = LLMCall(provider="openai", request_model="gpt-4.1")
+
+        chunk = OpenAILLM._end_stream(
+            call, TokenUsage(input_tokens=1, output_tokens=2), FinishReason.STOP, "m-1"
+        )
+
+        assert chunk.model == "m-1"
+        assert call.response_model == "m-1"
+        assert call.finish_reasons == ("stop",)
 
 
 class TestStreamErrors:

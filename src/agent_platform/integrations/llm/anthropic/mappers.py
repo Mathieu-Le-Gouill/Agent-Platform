@@ -262,7 +262,7 @@ def from_native_response(response: Message, model: str) -> LLMResponse:
             input_tokens=usage.input_tokens,
             output_tokens=usage.output_tokens,
         ),
-        model=model,
+        model=response.model or model,
         finish_reason=to_finish_reason(response.stop_reason),
         response_id=response.id,
     )

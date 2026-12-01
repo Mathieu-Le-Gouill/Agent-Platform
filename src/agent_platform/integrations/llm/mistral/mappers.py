@@ -188,7 +188,7 @@ def from_native_response(response: ChatCompletionResponse, model: str) -> LLMRes
             input_tokens=(usage.prompt_tokens or 0) if usage else 0,
             output_tokens=(usage.completion_tokens or 0) if usage else 0,
         ),
-        model=model,
+        model=response.model or model,
         finish_reason=to_finish_reason(response.choices[0].finish_reason),
         response_id=response.id,
     )

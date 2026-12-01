@@ -5,6 +5,7 @@ import pytest
 
 from agent_platform.core.errors import ConfigError
 from agent_platform.core.interfaces.llm.config import GenerationConfig
+from agent_platform.core.interfaces.llm.errors import LLMServedModelMismatchError
 from agent_platform.core.interfaces.llm.provenance import (
     CallRecord,
     PinnedModel,
@@ -22,11 +23,15 @@ PINNED = PinnedModel(
 )
 
 
+def _served(model: str = PINNED.version):
+    return make_fake_llm_response("answer").model_copy(update={"model": model})
+
+
 @pytest.fixture
 def inner() -> MagicMock:
     provider = MagicMock()
-    provider.generate.return_value = make_fake_llm_response("answer")
-    provider.agenerate = AsyncMock(return_value=make_fake_llm_response("answer"))
+    provider.generate.return_value = _served()
+    provider.agenerate = AsyncMock(return_value=_served())
     return provider
 
 
@@ -77,6 +82,20 @@ class TestGenerate:
 
         recorder.record.assert_not_called()
 
+    def test_served_model_differing_from_pin_raises_and_records_nothing(
+        self, inner, recorder, prompt
+    ):
+        inner.generate.return_value = _served("model-2025-02-02")
+        llm = RecordingLLMProvider(inner, PINNED, recorder)
+
+        with pytest.raises(LLMServedModelMismatchError) as exc:
+            llm.generate(prompt)
+
+        assert exc.value.retryable is False
+        assert PINNED.version in str(exc.value)
+        assert "model-2025-02-02" in str(exc.value)
+        recorder.record.assert_not_called()
+
     def test_model_mismatch_raises_before_calling_inner(self, inner, recorder, prompt):
         llm = RecordingLLMProvider(inner, PINNED, recorder)
 
@@ -113,6 +132,17 @@ class TestAgenerate:
         llm = RecordingLLMProvider(inner, PINNED, recorder)
 
         with pytest.raises(RuntimeError, match="boom"):
+            await llm.agenerate(prompt)
+
+        recorder.arecord.assert_not_called()
+
+    async def test_served_model_differing_from_pin_raises_and_records_nothing(
+        self, inner, recorder, prompt
+    ):
+        inner.agenerate.return_value = _served("model-2025-02-02")
+        llm = RecordingLLMProvider(inner, PINNED, recorder)
+
+        with pytest.raises(LLMServedModelMismatchError, match="model-2025-02-02"):
             await llm.agenerate(prompt)
 
         recorder.arecord.assert_not_called()

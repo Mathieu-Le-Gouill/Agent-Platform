@@ -208,7 +208,7 @@ def from_native_response(
             input_tokens=(usage.prompt_token_count or 0) if usage else 0,
             output_tokens=(usage.candidates_token_count or 0) if usage else 0,
         ),
-        model=model,
+        model=response.model_version or model,
         finish_reason=to_finish_reason(candidate.finish_reason if candidate else None),
         response_id=response.response_id,
     )

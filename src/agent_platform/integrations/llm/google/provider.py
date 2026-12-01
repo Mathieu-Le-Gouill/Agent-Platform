@@ -171,12 +171,14 @@ class GoogleLLM(
             usage: TokenUsage | None = None
             raw_finish_reason: object = None
             tool_call_count = 0
+            served_model: str | None = None
             events = await client.aio.models.generate_content_stream(
                 model=resolved.model,
                 contents=contents,
                 config=native_config,
             )
             async for chunk in events:
+                served_model = served_model or chunk.model_version
                 if chunk.candidates:
                     candidate = chunk.candidates[0]
                     if candidate.finish_reason is not None:
@@ -209,4 +211,9 @@ class GoogleLLM(
                         output_tokens=chunk.usage_metadata.candidates_token_count or 0,
                     )
 
-            yield self._end_stream(call, usage, to_finish_reason(raw_finish_reason))
+            yield self._end_stream(
+                call,
+                usage,
+                to_finish_reason(raw_finish_reason),
+                served_model or resolved.model,
+            )

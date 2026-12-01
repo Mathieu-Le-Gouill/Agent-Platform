@@ -173,5 +173,8 @@ class HuggingFaceLLM(
                     yield out
 
             yield self._end_stream(
-                call, stream.usage, to_finish_reason(stream.raw_finish_reason)
+                call,
+                stream.usage,
+                to_finish_reason(stream.raw_finish_reason),
+                stream.model or resolved.model,
             )

@@ -28,6 +28,10 @@ _Avoid_: Model id, model name (for the combined form)
 An exact model version, with its training cut-off and release date, that an LLM call is restricted to.
 _Avoid_: Model alias
 
+**Served Model**:
+The model id a vendor reports it actually answered with (`LLMResponse.model`), which must equal the Pinned Model version for a Call Record.
+_Avoid_: Requested model
+
 **Call Record**:
 The hashed request and response of one LLM call, kept so the call can be audited or replayed.
 _Avoid_: Trace, log entry

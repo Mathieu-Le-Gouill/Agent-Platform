@@ -207,15 +207,20 @@ class NativeLLMProvider(
         call: LLMCall,
         usage: TokenUsage | None,
         finish_reason: FinishReason,
+        model: str,
     ) -> StreamChunk:
         """Record a finished stream on its observation and return its last chunk.
 
         The last chunk is the only one that carries usage: callers add up the
         usage of every chunk, so the call's total must reach them exactly once.
+        It likewise alone carries `model`, the one the vendor served.
         """
         cls._record_usage(call, usage or TokenUsage.zero())
         call.finish_reasons = (finish_reason.value,)
-        return StreamChunk(delta="", finish_reason=finish_reason, usage=usage)
+        call.response_model = model
+        return StreamChunk(
+            delta="", finish_reason=finish_reason, usage=usage, model=model
+        )
 
     @classmethod
     def _record_response(cls, call: LLMCall, response: LLMResponse) -> None:

@@ -52,8 +52,10 @@ def _response(
     prompt_eval_count: int = 0,
     eval_count: int = 0,
     done_reason: str | None = "stop",
+    model: str | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
+        model=model,
         message=SimpleNamespace(content=content, tool_calls=tool_calls),
         done_reason=done_reason,
         prompt_eval_count=prompt_eval_count,
@@ -286,6 +288,17 @@ class TestToNativeParams:
 
 
 class TestFromNative:
+    def test_model_is_the_one_the_vendor_served(self):
+        response = _response("Hi", model="llama3.2:3b-instruct")
+        result = _from_native_response(response, model="llama3.2")
+        assert result.model == "llama3.2:3b-instruct"
+
+    @pytest.mark.parametrize("served", [None, ""])
+    def test_model_falls_back_to_requested_without_a_served_id(self, served):
+        response = _response("Hi", model=served)
+        result = _from_native_response(response, model="llama3.2")
+        assert result.model == "llama3.2"
+
     def test_simple_message(self):
         response = _response("Hello world", prompt_eval_count=1, eval_count=2)
         result = _from_native_response(response, model="llama3.2")
@@ -545,6 +558,41 @@ class TestOllamaLLMGenerate:
 
 
 class TestOllamaLLMStream:
+    async def _stream_models(self, mocker, served: list[str | None]):
+        mock_client_cls = mocker.patch(
+            "agent_platform.integrations.llm.ollama.provider.AsyncClient"
+        )
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        chunks = [
+            SimpleNamespace(
+                model=m,
+                message=SimpleNamespace(content="x", tool_calls=None),
+                done=False,
+            )
+            for m in served
+        ]
+
+        async def _gen():
+            for chunk in chunks:
+                yield chunk
+
+        mock_client.chat = AsyncMock(return_value=_gen())
+        provider = OllamaLLM()
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+        config = OllamaGenerationConfig(model="llama3.2")
+        return [c.model async for c in provider.stream(prompt, config=config)]
+
+    async def test_the_final_chunk_alone_carries_the_first_served_model(self, mocker):
+        models = await self._stream_models(mocker, [None, "llama3.2:3b", "later"])
+
+        assert models == [None, None, None, "llama3.2:3b"]
+
+    async def test_the_final_chunk_falls_back_to_the_requested_model(self, mocker):
+        models = await self._stream_models(mocker, [None, ""])
+
+        assert models == [None, None, "llama3.2"]
+
     async def test_stream_yields_text_and_usage(self, mocker):
         mock_client_cls = mocker.patch(
             "agent_platform.integrations.llm.ollama.provider.AsyncClient"
@@ -554,12 +602,17 @@ class TestOllamaLLMStream:
 
         chunks = [
             SimpleNamespace(
-                message=SimpleNamespace(content="Hello", tool_calls=None), done=False
+                model=None,
+                message=SimpleNamespace(content="Hello", tool_calls=None),
+                done=False,
             ),
             SimpleNamespace(
-                message=SimpleNamespace(content=" World", tool_calls=None), done=False
+                model=None,
+                message=SimpleNamespace(content=" World", tool_calls=None),
+                done=False,
             ),
             SimpleNamespace(
+                model=None,
                 message=None,
                 done=True,
                 done_reason="length",
@@ -628,6 +681,7 @@ class TestOllamaLLMStream:
 
         chunks = [
             SimpleNamespace(
+                model=None,
                 message=SimpleNamespace(
                     content=None,
                     tool_calls=[_tool_call("search", {"query": "hi"})],
@@ -635,6 +689,7 @@ class TestOllamaLLMStream:
                 done=False,
             ),
             SimpleNamespace(
+                model=None,
                 message=SimpleNamespace(
                     content=None,
                     tool_calls=[_tool_call("lookup", {"query": "ho"})],
@@ -642,6 +697,7 @@ class TestOllamaLLMStream:
                 done=False,
             ),
             SimpleNamespace(
+                model=None,
                 message=None,
                 done=True,
                 done_reason="stop",

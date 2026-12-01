@@ -438,6 +438,17 @@ class TestFromNative:
         assert result.usage.input_tokens == 1
         assert result.usage.output_tokens == 2
 
+    def test_model_is_the_one_the_vendor_served(self):
+        response = make_chat_completion("Hi", model="gpt-4.1-2025-04-14")
+        result = _from_native_response(response, model="gpt-4.1")
+        assert result.model == "gpt-4.1-2025-04-14"
+
+    @pytest.mark.parametrize("served", [None, ""])
+    def test_model_falls_back_to_requested_without_a_served_id(self, served):
+        response = make_chat_completion("Hi", model=served)
+        result = _from_native_response(response, model="gpt-4.1")
+        assert result.model == "gpt-4.1"
+
     def test_with_tool_calls(self):
         response = make_chat_completion(
             None,

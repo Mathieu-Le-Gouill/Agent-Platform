@@ -54,6 +54,11 @@ class ReplayLLMProvider(BaseLLMProvider):
                 f"call record pinned version {record.pinned.version!r} differs "
                 f"from {self._pinned.version!r}"
             )
+        if record.response.model != self._pinned.version:
+            raise LLMReplayMissError(
+                f"call record served model {record.response.model!r} differs "
+                f"from {self._pinned.version!r}"
+            )
         return record.response
 
     async def agenerate(

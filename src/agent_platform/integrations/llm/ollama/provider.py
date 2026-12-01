@@ -167,10 +167,12 @@ class OllamaLLM(
             usage: TokenUsage | None = None
             raw_finish_reason: str | None = None
             tool_call_count = 0
+            served_model: str | None = None
             events = await client.chat(
                 model=resolved.model, messages=messages, stream=True, **params
             )
             async for chunk in events:
+                served_model = served_model or chunk.model
                 delta = chunk.message.content if chunk.message else None
                 if delta:
                     yield StreamChunk(delta=delta)
@@ -199,4 +201,9 @@ class OllamaLLM(
                         output_tokens=chunk.eval_count or 0,
                     )
 
-            yield self._end_stream(call, usage, to_finish_reason(raw_finish_reason))
+            yield self._end_stream(
+                call,
+                usage,
+                to_finish_reason(raw_finish_reason),
+                served_model or resolved.model,
+            )

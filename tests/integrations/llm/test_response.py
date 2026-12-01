@@ -74,7 +74,11 @@ class TestStreamChunk:
         assert chunk.delta == "Hello"
         assert chunk.finish_reason == FinishReason.STOP
         assert chunk.usage is None
+        assert chunk.model is None
         assert chunk.tool_call_deltas == []
+
+    def test_carries_the_served_model(self):
+        assert StreamChunk(delta="", model="gpt-4.1-2025").model == "gpt-4.1-2025"
 
     def test_with_tool_call_deltas(self):
         delta = ToolCallDelta(index=0, id="call_1", name="search")

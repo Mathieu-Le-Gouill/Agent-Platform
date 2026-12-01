@@ -216,6 +216,7 @@ class AnthropicLLM(
             # carries cumulative counts, so the last one wins.
             usage: TokenUsage | None = None
             stop_reason: str | None = None
+            served_model: str | None = None
             events = cast(
                 "AsyncStream[RawMessageStreamEvent]",
                 await client.messages.create(
@@ -264,6 +265,7 @@ class AnthropicLLM(
                         ],
                     )
                 elif event.type == "message_start":
+                    served_model = served_model or event.message.model
                     usage = TokenUsage(
                         input_tokens=event.message.usage.input_tokens or 0,
                         output_tokens=event.message.usage.output_tokens or 0,
@@ -280,7 +282,12 @@ class AnthropicLLM(
                             output_tokens=event.usage.output_tokens or 0,
                         )
 
-            yield self._end_stream(call, usage, to_finish_reason(stop_reason))
+            yield self._end_stream(
+                call,
+                usage,
+                to_finish_reason(stop_reason),
+                served_model or resolved.model,
+            )
 
     # Not retried: a failure after the request left may mean the batch was
     # created and will be billed, and a second submission would run it twice.

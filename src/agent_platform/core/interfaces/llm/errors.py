@@ -11,6 +11,7 @@ __all__ = [
     "LLMRateLimitError",
     "LLMContextWindowError",
     "LLMReplayMissError",
+    "LLMServedModelMismatchError",
 ]
 
 
@@ -37,6 +38,15 @@ class LLMContextWindowError(LLMError):
 class LLMReplayMissError(LLMError):
     """A replayed call has no usable Call Record. Never retryable: asking
     again cannot make a missing or corrupt record appear."""
+
+    def __init__(self, message: str = "", **kwargs: Any) -> None:
+        kwargs["retryable"] = False
+        super().__init__(message, **kwargs)
+
+
+class LLMServedModelMismatchError(LLMError):
+    """The vendor served a model other than the pinned one. Never retryable:
+    asking again does not change which model answers."""
 
     def __init__(self, message: str = "", **kwargs: Any) -> None:
         kwargs["retryable"] = False
