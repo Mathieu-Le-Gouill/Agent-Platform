@@ -102,8 +102,9 @@ class UsageLimitExceeded(PlatformError):
     kept in `last_message` (and, for a non-streamed call, `last_response`).
     `turn_message` is set only by the agent whose own model call crossed the
     limit, so a reply from another call made during its turn (a guardrail's,
-    say) never joins the conversation as the agent's. `tally` is the scope
-    that raised it.
+    say) never joins the conversation as the agent's, and only once its
+    output guardrails passed it: `last_message` is the unchecked reply, for
+    diagnosis only. `tally` is the scope that raised it.
     """
 
     def __init__(

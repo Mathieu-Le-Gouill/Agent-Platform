@@ -244,8 +244,53 @@ class Agent:
         if self._guardrail_pipeline is None:
             return await generate(messages)
 
+        pipeline = self._guardrail_pipeline
         ctx = GuardrailContext(messages=messages)
-        return await self._guardrail_pipeline.run(ctx, lambda c: generate(c.messages))
+        own_limit: UsageLimitExceeded | None = None
+
+        async def operation(c: GuardrailContext) -> AssistantMessage:
+            nonlocal own_limit
+            try:
+                return await generate(c.messages)
+            except UsageLimitExceeded as exc:
+                own_limit = exc
+                raise
+
+        try:
+            return await pipeline.run(ctx, operation)
+        except UsageLimitExceeded as exc:
+            reply, exc.turn_message = exc.turn_message, None
+            # A limit a guardrail's own call raised carries no reply of this
+            # agent's, even if that call was another Agent's.
+            if exc is own_limit and reply is not None:
+                exc.turn_message = await self._checked_limited_reply(
+                    pipeline, ctx, reply
+                )
+            raise
+
+    async def _checked_limited_reply(
+        self,
+        pipeline: MiddlewarePipeline[GuardrailContext, AssistantMessage],
+        ctx: GuardrailContext,
+        reply: AssistantMessage,
+    ) -> AssistantMessage | None:
+        """Run the output guardrails on a reply that crossed a usage limit.
+
+        The limit was raised before the pipeline's `after` hooks could see the
+        reply, and an unchecked reply must not join the conversation. Any
+        failure drops it (fail closed); the limit stays the error the caller
+        gets, so a guardrail's error, a second limit included, is only logged.
+        """
+        try:
+            return await pipeline.after(ctx, reply)
+        except Exception as exc:  # noqa: BLE001 - fail closed, the limit is re-raised
+            logger.info(
+                "Agent '%s' dropped the reply that crossed a usage limit: "
+                "an output guardrail did not pass it (%s)",
+                self._name,
+                type(exc).__name__,
+            )
+            return None
 
     def _check_response_schema(self, assistant_msg: AssistantMessage) -> str | None:
         if assistant_msg.tool_calls or self._response_schema is None:

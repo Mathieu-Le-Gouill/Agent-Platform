@@ -293,6 +293,59 @@ class TestCircuitCounting:
         assert chain._circuits[0].state is expected_state
 
 
+class TestUsageLimitLeavesTheCircuitAlone:
+    """A crossed limit is the caller's budget, neither a success nor a failure:
+    the failures counted before it still count after it."""
+
+    @staticmethod
+    def _limit() -> UsageLimitExceeded:
+        return UsageLimitExceeded(
+            "limit",
+            scope="run",
+            limit_name="total_tokens_limit",
+            limit=1,
+            usage=Usage(),
+        )
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_failures_before_a_limit_still_count(self, prompt, streaming):
+        outcomes: list[Exception] = [
+            *[ProviderError("down", retryable=True)] * 4,
+            self._limit(),
+            ProviderError("down", retryable=True),
+        ]
+        primary = _mock_provider()
+        primary.agenerate.side_effect = outcomes
+
+        async def _stream(*args, **kwargs):
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, UsageLimitExceeded):
+                # The limit is crossed on the last chunk, after output was sent.
+                yield make_text_stream_chunks(["paid"])[0]
+            raise outcome
+
+        primary.stream.side_effect = _stream
+        chain = FallbackLLMProvider([FallbackEntry(provider=primary, model="m")])
+
+        async def call() -> None:
+            if streaming:
+                async for _ in chain.stream(prompt):
+                    pass
+            else:
+                await chain.agenerate(prompt)
+
+        for _ in range(4):
+            with pytest.raises(ProviderError):
+                await call()
+        with pytest.raises(UsageLimitExceeded):
+            await call()
+        assert chain._circuits[0].state is CircuitState.CLOSED
+
+        with pytest.raises(ProviderError):
+            await call()
+        assert chain._circuits[0].state is CircuitState.OPEN
+
+
 class TestStreamedVendorErrors:
     @pytest.mark.asyncio
     async def test_streamed_bad_requests_leave_every_circuit_closed(self, prompt):

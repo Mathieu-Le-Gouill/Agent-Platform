@@ -36,6 +36,17 @@ class ResultRewritingMiddleware:
 
 
 class TestMiddlewarePipeline:
+    async def test_after_runs_every_after_hook_innermost_first(self):
+        log: list[str] = []
+        pipeline = MiddlewarePipeline(
+            [RecordingMiddleware(log), ResultRewritingMiddleware()]
+        )
+
+        result = await pipeline.after("ctx", "reply")
+
+        assert result == "wrapped:reply"
+        assert log == ["after:ctx:wrapped:reply"]
+
     @pytest.mark.asyncio
     async def test_runs_operation_when_no_short_circuit(self):
         log: list[str] = []

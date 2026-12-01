@@ -26,7 +26,13 @@ from tests.helpers import (
     make_fake_stream,
     make_text_stream_chunks,
 )
-from tests.helpers.agents import StrictWeatherTool, WeatherTool, invoke_agent_span
+from tests.helpers.agents import (
+    BlockingOutputGuardrail,
+    RewritingGuardrail,
+    StrictWeatherTool,
+    WeatherTool,
+    invoke_agent_span,
+)
 from tests.helpers.usage import ScriptedLLM, usage_response
 
 
@@ -414,6 +420,15 @@ def _counting_agent(
     )
 
 
+async def _run(ex: AgentExecutor, messages: list, streaming: bool) -> None:
+    """Run `ex` on `messages`; the streaming path keeps its own message list."""
+    if streaming:
+        async for _ in ex.run_streaming(messages[-1].text):
+            pass
+    else:
+        await ex.run_in_place(messages)
+
+
 def _tool_turn(*call_ids: str):
     return usage_response(tool_calls=[(call_id, "count", {}) for call_id in call_ids])
 
@@ -522,6 +537,70 @@ class TestExecutorUsageLimits:
         assert caught.value.last_message.text == "guardrail verdict"
         assert caught.value.turn_message is None
         assert [m.text for m in messages] == ["go"]
+
+    async def test_a_guardrail_agents_reply_that_crosses_a_limit_is_not_kept(self):
+        judge = Agent(name="judge", llm=ScriptedLLM([usage_response("verdict")]))
+
+        class _AgentGuardrail:
+            async def before(self, ctx):
+                return None
+
+            async def after(self, ctx, result):
+                await judge.think([UserMessage(content="check")])
+                return result
+
+        agent = Agent(
+            name="guarded",
+            llm=ScriptedLLM([usage_response("answer")]),
+            guardrails=[_AgentGuardrail()],
+        )
+        ex = AgentExecutor(agent, usage_limits=UsageLimits(total_tokens_limit=20))
+        messages = [UserMessage(content="go")]
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            await ex.run_in_place(messages)
+
+        assert caught.value.turn_message is None
+        assert [m.text for m in messages] == ["go"]
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_a_crossing_answer_is_kept_as_the_output_guardrails_return_it(
+        self, streaming
+    ):
+        agent = Agent(
+            name="guarded",
+            llm=ScriptedLLM([usage_response("secret", output_tokens=5)]),
+            guardrails=[RewritingGuardrail()],
+        )
+        ex = AgentExecutor(agent, usage_limits=UsageLimits(total_tokens_limit=10))
+        messages = [UserMessage(content="go")]
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            await _run(ex, messages, streaming)
+
+        assert caught.value.turn_message.text == "[redacted]"
+        if not streaming:
+            assert messages[-1].text == "[redacted]"
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_a_crossing_answer_an_output_guardrail_blocks_is_dropped(
+        self, streaming
+    ):
+        agent = Agent(
+            name="guarded",
+            llm=ScriptedLLM([usage_response("flagged", output_tokens=5)]),
+            guardrails=[BlockingOutputGuardrail()],
+        )
+        ex = AgentExecutor(agent, usage_limits=UsageLimits(total_tokens_limit=10))
+        messages = [UserMessage(content="go")]
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            await _run(ex, messages, streaming)
+
+        assert caught.value.turn_message is None
+        assert caught.value.last_message.text == "flagged"
+        if not streaming:
+            assert [m.text for m in messages] == ["go"]
 
     @pytest.mark.parametrize("streaming", [False, True])
     async def test_every_tool_call_that_runs_is_charged(self, streaming):
