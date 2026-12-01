@@ -216,24 +216,6 @@ class WorkflowGraph(Generic[StateT]):
         return visited
 
 
-async def _save_after_failure(
-    checkpointer: Checkpointer[WorkflowCheckpoint[StateT]],
-    run_id: str,
-    checkpoint: WorkflowCheckpoint[StateT],
-) -> None:
-    """Save `checkpoint` while a node's error is in flight; a failed save is
-    logged, never raised over that error."""
-    try:
-        await checkpointer.save(run_id, checkpoint)
-    except Exception:
-        _logger.warning(
-            "Could not save the checkpoint of workflow run '%s' after a node "
-            "failed; its last saved usage is out of date",
-            run_id,
-            exc_info=True,
-        )
-
-
 class CompiledWorkflow(Generic[StateT]):
     """A validated, runnable graph. Only `WorkflowGraph.compile()` constructs
     one, so by the time `arun`/`resume` execute, the graph shape is already
@@ -425,3 +407,21 @@ class CompiledWorkflow(Generic[StateT]):
             if next_node == END:
                 return
             current = next_node
+
+
+async def _save_after_failure(
+    checkpointer: Checkpointer[WorkflowCheckpoint[StateT]],
+    run_id: str,
+    checkpoint: WorkflowCheckpoint[StateT],
+) -> None:
+    """Save `checkpoint` while a node's error is in flight; a failed save is
+    logged, never raised over that error."""
+    try:
+        await checkpointer.save(run_id, checkpoint)
+    except Exception:
+        _logger.warning(
+            "Could not save the checkpoint of workflow run '%s' after a node "
+            "failed; its last saved usage is out of date",
+            run_id,
+            exc_info=True,
+        )

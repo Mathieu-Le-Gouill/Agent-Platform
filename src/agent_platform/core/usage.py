@@ -351,14 +351,6 @@ class UsageTally:
         )
 
 
-def _token_counts(tokens: TokenUsage) -> tuple[tuple[str, int], ...]:
-    return (
-        ("input_tokens", tokens.input_tokens),
-        ("output_tokens", tokens.output_tokens),
-        ("total_tokens", tokens.total_tokens),
-    )
-
-
 _active: ContextVar[tuple[UsageTally, ...]] = ContextVar(
     "agent_platform_usage_tallies", default=()
 )
@@ -406,13 +398,6 @@ def usage_budget(
     tally = UsageTally("budget", limits, start=start, cost_estimator=cost_estimator)
     with track_usage(tally):
         yield tally
-
-
-def _raise_first(errors: Sequence[PlatformError | None]) -> None:
-    """Raise the innermost scope's error, the one closest to the call."""
-    for error in reversed(errors):
-        if error is not None:
-            raise error
 
 
 def check_before_request(model: str | None = None) -> None:
@@ -489,3 +474,18 @@ def charge_tool_calls(count: int) -> None:
     check_tool_calls(count)
     for tally in _active.get():
         tally.add(Usage(tool_calls=count))
+
+
+def _token_counts(tokens: TokenUsage) -> tuple[tuple[str, int], ...]:
+    return (
+        ("input_tokens", tokens.input_tokens),
+        ("output_tokens", tokens.output_tokens),
+        ("total_tokens", tokens.total_tokens),
+    )
+
+
+def _raise_first(errors: Sequence[PlatformError | None]) -> None:
+    """Raise the innermost scope's error, the one closest to the call."""
+    for error in reversed(errors):
+        if error is not None:
+            raise error
