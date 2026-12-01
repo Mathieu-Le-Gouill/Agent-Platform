@@ -1,9 +1,11 @@
+import hashlib
 from datetime import date
 
 import pytest
 from pydantic import BaseModel, ValidationError
 
 from agent_platform.core.errors import ConfigError
+from agent_platform.core.errors import ValidationError as PlatformValidationError
 from agent_platform.core.interfaces.llm.config import GenerationConfig
 from agent_platform.core.interfaces.llm.provenance import (
     CallRecord,
@@ -14,16 +16,25 @@ from agent_platform.core.interfaces.llm.provenance import (
     resolve_pinned_config,
     response_hash,
 )
-from agent_platform.core.interfaces.llm.response import LLMResponse
+from agent_platform.core.interfaces.llm.response import LLMResponse, ResponseFormat
 from agent_platform.core.schemas.document import AudioDocument, ImageDocument
 from agent_platform.core.schemas.message import (
     AudioBlock,
     ImageBlock,
     Prompt,
     TextBlock,
+    ToolCall,
+    ToolResult,
+    UserMessage,
 )
 from agent_platform.core.schemas.token import TokenUsage
 from tests.helpers import make_fake_llm_response
+
+# Pinned on purpose: if this changes, stored Call Records stop replaying.
+# Change the canonical form only together with a new hash scheme version.
+GOLDEN_REQUEST_DIGEST = (
+    "sha256:d2a6b486b96b5880df2e782d51021c2857e3a74ac530df62551ea3769a230ccd"
+)
 
 
 class _SearchArgs(BaseModel):
@@ -86,7 +97,6 @@ class TestRequestHash:
         second = _hash(Prompt.build(system="s", user="hello"))
 
         assert first == second
-        assert len(first) == 64
 
     def test_changes_with_text(self):
         assert _hash(Prompt.build(user="a")) != _hash(Prompt.build(user="b"))
@@ -183,7 +193,111 @@ class TestResponseHash:
             message=None, usage=TokenUsage(input_tokens=0, output_tokens=0), model="m"
         )
 
-        assert len(response_hash(response)) == 64
+        assert response_hash(response).startswith("sha256:")
+
+
+class TestHashSchemeV1:
+    def test_digest_is_prefixed_hex_sha256(self):
+        digest = _hash()
+
+        assert digest.startswith("sha256:")
+        assert len(digest.removeprefix("sha256:")) == 64
+
+    def test_matches_hand_written_canonical_json(self):
+        prompt = Prompt(messages=[UserMessage(content="hi")])
+        config = GenerationConfig(model="m", temperature=0.5, max_tokens=10, seed=7)
+        expected = (
+            '{"config":{"max_tokens":"10","model":"m","response_format":"text",'
+            '"seed":"7","temperature":"0.5"},'
+            '"messages":[{"content":"hi","role":"user"}],"tools":[]}'
+        )
+
+        assert request_hash(prompt, config, None) == (
+            "sha256:" + hashlib.sha256(expected.encode("utf-8")).hexdigest()
+        )
+
+    def test_numbers_become_strings_and_booleans_stay(self):
+        prompt = Prompt.build(user="hi").add_assistant(
+            "",
+            tool_calls=[
+                ToolCall(
+                    id="c1",
+                    name="search",
+                    arguments={"limit": 3, "score": 0.25, "exact": True},
+                )
+            ],
+        )
+
+        payload = canonical_request(prompt, GenerationConfig(temperature=0.5), None)
+
+        assert payload["config"]["temperature"] == "0.5"
+        assert payload["messages"][1]["tool_calls"][0]["arguments"] == {
+            "limit": "3",
+            "score": "0.25",
+            "exact": True,
+        }
+
+    @pytest.mark.parametrize("value", [float("nan"), float("inf")])
+    def test_non_finite_number_is_rejected(self, value):
+        with pytest.raises(PlatformValidationError, match="finite"):
+            _hash(config=GenerationConfig(model="m", temperature=value))
+
+    def test_unset_optional_config_field_leaves_hash_unchanged(self):
+        class ExtendedConfig(GenerationConfig):
+            new_knob: int | None = None
+            new_list: list[str] = []
+
+        assert _hash(config=ExtendedConfig(model="m")) == _hash(
+            config=GenerationConfig(model="m")
+        )
+        assert _hash(config=ExtendedConfig(model="m", new_knob=1)) != _hash(
+            config=GenerationConfig(model="m")
+        )
+
+    def test_unset_optional_message_field_is_omitted(self):
+        payload = canonical_request(Prompt.build(user="hi"), GenerationConfig(), None)
+
+        assert payload["messages"][0] == {"content": "hi", "role": "user"}
+
+    def test_golden_digest_is_stable(self):
+        image = ImageDocument(content=b"\x89PNG\x00\xff", source="a.png")
+        prompt = (
+            Prompt.build(
+                system="You classify headlines.",
+                user_blocks=[TextBlock(text="Classify: é"), ImageBlock(image=image)],
+            )
+            .add_assistant(
+                "",
+                tool_calls=[
+                    ToolCall(
+                        id="call_1",
+                        name="search",
+                        arguments={"query": "q", "limit": 3, "w": 0.1, "x": None},
+                    )
+                ],
+            )
+            .add_tool_result(
+                ToolResult(tool_call_id="call_1", name="search", content="r")
+            )
+        )
+        config = GenerationConfig(
+            model="model-2025-01-01",
+            extra_params={"logprobs": True},
+            temperature=0.0,
+            max_tokens=256,
+            top_p=0.9,
+            top_k=40,
+            stop_sequences=["\n\n"],
+            seed=42,
+            frequency_penalty=0.1,
+            presence_penalty=-0.2,
+            response_format=ResponseFormat.JSON_SCHEMA,
+            json_schema={"type": "object", "properties": {"n": {"minimum": 0}}},
+            reasoning_effort="low",
+            parallel_tool_calls=False,
+        )
+
+        assert request_hash(prompt, config, [_Tool()]) == GOLDEN_REQUEST_DIGEST
 
 
 class TestResolvePinnedConfig:
@@ -246,3 +360,44 @@ class TestInMemoryCallRecords:
         record = self._record()
 
         assert InMemoryCallRecords([record]).get(record.request_hash) == record
+
+
+class TestCallRecord:
+    def _record(self) -> CallRecord:
+        prompt = Prompt.build(user="hi")
+        config = GenerationConfig(model="m", temperature=0.7)
+        response = make_fake_llm_response(
+            "yo", tool_calls=[{"id": "c1", "name": "f", "args": {"p": 0.5}}]
+        )
+        return CallRecord(
+            pinned=_pinned(),
+            request_hash=request_hash(prompt, config, None),
+            request=canonical_request(prompt, config, None),
+            response_hash=response_hash(response),
+            response=response,
+        )
+
+    def test_defaults_to_scheme_v1(self):
+        assert self._record().hash_scheme == "v1"
+
+    def test_rejects_unknown_scheme(self):
+        with pytest.raises(ValidationError):
+            CallRecord.model_validate(
+                {**self._record().model_dump(), "hash_scheme": "v0"}
+            )
+
+    def test_stays_intact_after_json_round_trip(self):
+        record = self._record()
+
+        restored = CallRecord.model_validate_json(record.model_dump_json())
+
+        assert restored.is_intact()
+        assert restored.request_hash == record.request_hash
+
+    def test_edited_request_is_not_intact(self):
+        record = self._record()
+        edited = record.model_copy(
+            update={"request": {**record.request, "tools": ["x"]}}
+        )
+
+        assert not edited.is_intact()
