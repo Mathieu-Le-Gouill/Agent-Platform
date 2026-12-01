@@ -19,19 +19,16 @@ from agent_platform.core.schemas.message import (
     Message,
     UserMessage,
 )
-from agent_platform.core.schemas.token import TokenUsage
+from agent_platform.core.schemas.usage import Usage
 from agent_platform.core.token_usage import TokenUsageAggregator
+from agent_platform.core.usage import (
+    UsageLimitExceeded,
+    UsageLimits,
+    UsageTally,
+    track_usage,
+)
 
 _logger = logging.getLogger(__name__)
-
-
-def _without_dangling_tool_call(messages: list[Message]) -> list[Message]:
-    """Return `messages` without a trailing assistant message that asks for
-    tool calls: being last, its calls have no results."""
-    if messages and isinstance(messages[-1], AssistantMessage):
-        if messages[-1].tool_calls:
-            return messages[:-1]
-    return messages
 
 
 class ConversationAgent(Agent):
@@ -51,7 +48,12 @@ class ConversationAgent(Agent):
         conversation_id: UUID | None = None,
         token_usage_aggregator: TokenUsageAggregator | None = None,
         cost_estimator: CostEstimator | None = None,
+        usage_limits: UsageLimits | None = None,
+        conversation_usage_limits: UsageLimits | None = None,
     ) -> None:
+        """`usage_limits` caps each turn's run; `conversation_usage_limits` caps
+        the conversation's whole lifetime, saved usage included (see
+        `core/usage.py`). Neither is saved: rebuild the agent to change them."""
         if context_strategy is not None and max_history_turns is not None:
             raise ValueError(
                 "pass either max_history_turns or context_strategy, not both"
@@ -69,7 +71,9 @@ class ConversationAgent(Agent):
             cost_estimator=cost_estimator,
         )
         self._history: list[Message] = []
-        self._executor = AgentExecutor(self, max_iterations=max_iterations)
+        self._executor = AgentExecutor(
+            self, max_iterations=max_iterations, usage_limits=usage_limits
+        )
         self._context_strategy = context_strategy or (
             TurnCountStrategy(max_history_turns)
             if max_history_turns is not None
@@ -79,8 +83,16 @@ class ConversationAgent(Agent):
         self._conversation_id = conversation_id
         self._turn_lock = asyncio.Lock()
         # The conversation's cumulative usage, the one value saved in its
-        # record, whether or not an aggregator also tracks it.
-        self._conversation_usage = TokenUsage.zero()
+        # record. Bound for each whole turn, so every model call of the turn
+        # counts, summaries and calls made inside tools included.
+        self._usage = UsageTally(
+            "conversation", conversation_usage_limits, cost_estimator=cost_estimator
+        )
+
+    @property
+    def usage(self) -> Usage:
+        """The conversation's cumulative usage, saved usage included."""
+        return self._usage.usage
 
     @property
     def history(self) -> list[Message]:
@@ -113,7 +125,8 @@ class ConversationAgent(Agent):
         the caller must not resend it.
         """
         async with self._turn_lock:
-            return await self._chat_turn(user_input)
+            with track_usage(self._usage):
+                return await self._chat_turn(user_input)
 
     async def _chat_turn(self, user_input: str) -> str:
         self.add_user_message(user_input)
@@ -144,18 +157,12 @@ class ConversationAgent(Agent):
 
         return result
 
-    def _record_usage(self, usage: TokenUsage) -> None:
-        self._conversation_usage += usage
-        super()._record_usage(usage)
-
     async def _save_record(self) -> None:
         if self._checkpointer is None:
             return
         await self._checkpointer.save(
             str(self._conversation_id),
-            ConversationRecord(
-                messages=list(self._history), usage=self._conversation_usage
-            ),
+            ConversationRecord(messages=list(self._history), usage=self._usage.usage),
         )
 
     async def _persist_after_failure(self) -> None:
@@ -171,9 +178,23 @@ class ConversationAgent(Agent):
             )
 
     async def _truncate_history(self) -> None:
+        """Trim the history; a trim refused by a usage limit keeps it whole.
+
+        A summarizing strategy calls the model, which a passed limit refuses.
+        The turn is already over (answered or failed), so its outcome and its
+        save must not depend on the trim: the history is saved untrimmed, and
+        the next turn hits the same limit before it calls the model.
+        """
         if self._context_strategy is None:
             return
-        self._history = await self._context_strategy.trim(self._history)
+        try:
+            self._history = await self._context_strategy.trim(self._history)
+        except UsageLimitExceeded:
+            _logger.info(
+                "History of conversation '%s' kept untrimmed: a usage limit "
+                "refused the trim",
+                self._conversation_id,
+            )
 
     def with_conversation(self, conversation_id: UUID) -> ConversationAgent:
         """Returns a new agent with this agent's configuration and an empty history.
@@ -197,6 +218,8 @@ class ConversationAgent(Agent):
                 TokenUsageAggregator() if self._usage_aggregator is not None else None
             ),
             cost_estimator=self._cost_estimator,
+            usage_limits=self._executor.usage_limits,
+            conversation_usage_limits=self._usage.limits,
         )
 
     @classmethod
@@ -216,9 +239,12 @@ class ConversationAgent(Agent):
         context_strategy: ContextStrategy | None = None,
         token_usage_aggregator: TokenUsageAggregator | None = None,
         cost_estimator: CostEstimator | None = None,
+        usage_limits: UsageLimits | None = None,
+        conversation_usage_limits: UsageLimits | None = None,
     ) -> ConversationAgent:
-        """Rebuild the agent of a saved conversation: its history and, under
-        its conversation id in `token_usage_aggregator`, its cumulative usage
+        """Rebuild the agent of a saved conversation: its history, its
+        cumulative usage (which `conversation_usage_limits` keep counting from)
+        and, under its conversation id in `token_usage_aggregator`, its tokens
         (replacing any total that key already had)."""
         agent = cls(
             name=name,
@@ -234,11 +260,22 @@ class ConversationAgent(Agent):
             conversation_id=conversation_id,
             token_usage_aggregator=token_usage_aggregator,
             cost_estimator=cost_estimator,
+            usage_limits=usage_limits,
+            conversation_usage_limits=conversation_usage_limits,
         )
         saved = await checkpointer.load(str(conversation_id))
         if saved is not None:
             agent._history = list(saved.messages)
-            agent._conversation_usage = saved.usage
+            agent._usage.add(saved.usage)
             if agent._usage_aggregator is not None:
-                agent._usage_aggregator.restore(agent._usage_key, saved.usage)
+                agent._usage_aggregator.restore(agent._usage_key, saved.usage.tokens)
         return agent
+
+
+def _without_dangling_tool_call(messages: list[Message]) -> list[Message]:
+    """Return `messages` without a trailing assistant message that asks for
+    tool calls: being last, its calls have no results."""
+    if messages and isinstance(messages[-1], AssistantMessage):
+        if messages[-1].tool_calls:
+            return messages[:-1]
+    return messages

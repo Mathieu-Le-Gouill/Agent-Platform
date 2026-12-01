@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 
+from agent_platform.core.cost import CostEstimator
+from agent_platform.core.errors import ConfigError
 from agent_platform.core.observability import WorkflowNode, observe
 from agent_platform.core.persistence import Checkpointer
+from agent_platform.core.schemas.usage import Usage
+from agent_platform.core.usage import UsageTally, active_tallies, track_usage
 from agent_platform.workflows.errors import (
     WorkflowExecutionError,
     WorkflowValidationError,
@@ -26,6 +31,8 @@ __all__ = [
 ]
 
 StateT = TypeVar("StateT", bound=WorkflowState)
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -140,7 +147,14 @@ class WorkflowGraph(Generic[StateT]):
         self._conditional_edges[from_node] = (router, path_map)
         return self
 
-    def compile(self, *, max_steps: int = 100) -> CompiledWorkflow[StateT]:
+    def compile(
+        self,
+        *,
+        max_steps: int = 100,
+        cost_estimator: CostEstimator | None = None,
+    ) -> CompiledWorkflow[StateT]:
+        """`cost_estimator` prices the usage each checkpoint stores; a
+        checkpointed run inside a `cost_limit` budget requires it."""
         entry_point = self._entry_point
         if entry_point is None:
             raise WorkflowValidationError("call set_entry_point() before compile()")
@@ -183,6 +197,7 @@ class WorkflowGraph(Generic[StateT]):
             conditional_edges=dict(self._conditional_edges),
             entry_point=entry_point,
             max_steps=max_steps,
+            cost_estimator=cost_estimator,
         )
 
     def _reachable_nodes(self, entry_point: str) -> set[str]:
@@ -214,12 +229,31 @@ class CompiledWorkflow(Generic[StateT]):
         conditional_edges: dict[str, tuple[Router[StateT], dict[str, str]]],
         entry_point: str,
         max_steps: int = 100,
+        cost_estimator: CostEstimator | None = None,
     ) -> None:
         self._nodes = nodes
         self._edges = edges
         self._conditional_edges = conditional_edges
         self._entry_point = entry_point
         self._max_steps = max_steps
+        self._cost_estimator = cost_estimator
+
+    def _require_priced_checkpoints(
+        self, checkpointer: Checkpointer[WorkflowCheckpoint[StateT]] | None
+    ) -> None:
+        """Refuse a checkpointed run under a `cost_limit` that would store no cost.
+
+        A resume adds the stored usage to its budgets, so an unpriced
+        checkpoint would let a resumed run spend past the limit.
+        """
+        if checkpointer is None or self._cost_estimator is not None:
+            return
+        if any(tally.limits.cost_limit is not None for tally in active_tallies()):
+            raise ConfigError(
+                "A checkpointed workflow run under a cost_limit needs "
+                "compile(cost_estimator=...) to price the usage it saves",
+                code="cost_limit_without_estimator",
+            )
 
     def _next_node(self, current: str, state: StateT) -> tuple[str, str | None]:
         """The node to run after `current`, and the route key a router picked
@@ -256,6 +290,7 @@ class CompiledWorkflow(Generic[StateT]):
         """
         if checkpointer is not None and run_id is None:
             raise WorkflowExecutionError("run_id is required when checkpointer is set")
+        self._require_priced_checkpoints(checkpointer)
 
         async for state in self._run_from(
             self._entry_point, initial_state, checkpointer, run_id
@@ -281,12 +316,20 @@ class CompiledWorkflow(Generic[StateT]):
                 f"'{checkpoint.next_node}'"
             )
 
+        self._require_priced_checkpoints(checkpointer)
+        # What the run spent before counts toward the budgets it resumes in.
+        # A budget that already counted it (the same tally, reused) counts it
+        # twice, erring toward the limit.
+        for tally in active_tallies():
+            tally.add(checkpoint.usage)
+
         async for state in self._run_from(
             checkpoint.next_node,
             checkpoint.state,
             checkpointer,
             run_id,
             steps=checkpoint.steps,
+            usage=checkpoint.usage,
         ):
             yield state
 
@@ -298,7 +341,13 @@ class CompiledWorkflow(Generic[StateT]):
         run_id: str | None,
         *,
         steps: int = 0,
+        usage: Usage | None = None,
     ) -> AsyncIterator[StateT]:
+        # This run's own usage, the one each checkpoint stores. Host budgets
+        # wrapping the run count the same calls through their own binding.
+        run_usage = UsageTally(
+            "budget", start=usage, cost_estimator=self._cost_estimator
+        )
         current = start_node
         while True:
             steps += 1
@@ -309,22 +358,48 @@ class CompiledWorkflow(Generic[StateT]):
                 )
 
             node_fn = self._nodes[current]
-            with observe(WorkflowNode(node=current, step=steps)) as node:
-                # Bound only around the node call, so the consumer of this
-                # generator never sees it between two nodes.
-                with bind_step(StepContext(run_id, current, steps)):
-                    state = await node_fn(state)
-                # Resolved inside the span so the trace shows where the run
-                # went next, and which branch a router chose to send it there.
-                next_node, route = self._next_node(current, state)
-                node.next_node = next_node
-                node.route = route
+            try:
+                with observe(WorkflowNode(node=current, step=steps)) as node:
+                    # Bound only around the node call, so the consumer of this
+                    # generator never sees them between two nodes.
+                    with (
+                        bind_step(StepContext(run_id, current, steps)),
+                        track_usage(run_usage),
+                    ):
+                        next_state = await node_fn(state)
+                    # Resolved inside the span so the trace shows where the run
+                    # went next, and which branch a router chose to send it there.
+                    next_node, route = self._next_node(current, next_state)
+                    node.next_node = next_node
+                    node.route = route
+            except Exception:
+                if checkpointer is not None:
+                    assert run_id is not None
+                    # The failed node is retried on resume; what it spent is not
+                    # forgotten.
+                    await _save_after_failure(
+                        checkpointer,
+                        run_id,
+                        WorkflowCheckpoint(
+                            next_node=current,
+                            state=state,
+                            steps=steps - 1,
+                            usage=run_usage.usage,
+                        ),
+                    )
+                raise
+            state = next_state
 
             if checkpointer is not None:
                 assert run_id is not None
                 await checkpointer.save(
                     run_id,
-                    WorkflowCheckpoint(next_node=next_node, state=state, steps=steps),
+                    WorkflowCheckpoint(
+                        next_node=next_node,
+                        state=state,
+                        steps=steps,
+                        usage=run_usage.usage,
+                    ),
                 )
 
             yield state
@@ -332,3 +407,21 @@ class CompiledWorkflow(Generic[StateT]):
             if next_node == END:
                 return
             current = next_node
+
+
+async def _save_after_failure(
+    checkpointer: Checkpointer[WorkflowCheckpoint[StateT]],
+    run_id: str,
+    checkpoint: WorkflowCheckpoint[StateT],
+) -> None:
+    """Save `checkpoint` while a node's error is in flight; a failed save is
+    logged, never raised over that error."""
+    try:
+        await checkpointer.save(run_id, checkpoint)
+    except Exception:
+        _logger.warning(
+            "Could not save the checkpoint of workflow run '%s' after a node "
+            "failed; its last saved usage is out of date",
+            run_id,
+            exc_info=True,
+        )

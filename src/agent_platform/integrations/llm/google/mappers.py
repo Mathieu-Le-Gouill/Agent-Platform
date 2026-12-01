@@ -41,6 +41,7 @@ __all__ = [
     "from_native_response",
     "to_native_config",
     "to_native_contents",
+    "usage_from_native",
 ]
 
 logger = logging.getLogger(__name__)
@@ -131,29 +132,6 @@ def to_native_contents(
     return ("\n\n".join(system_parts) if system_parts else None, contents)
 
 
-def _thinking_config(config: GoogleGenerationConfig) -> types.ThinkingConfig | None:
-    """Returns the thinking config: the provider budget, else the generic level.
-
-    The generic level is clamped to the `thinking_level` values the model
-    accepts.
-    """
-    if config.thinking_budget is not None:
-        return types.ThinkingConfig(
-            thinking_budget=config.thinking_budget,
-            include_thoughts=config.include_thoughts,
-        )
-    level = config.reasoning_effort
-    if level is None:
-        return None
-    supported = levels_for_model(config.model, _THINKING_LEVELS) or _MINIMAL_TO_HIGH
-    native_level = types.ThinkingLevel(
-        nearest_level("google", level, supported, config.model).upper()
-    )
-    return types.ThinkingConfig(
-        thinking_level=native_level, include_thoughts=config.include_thoughts
-    )
-
-
 def to_native_config(
     config: GoogleGenerationConfig,
     system: str | None,
@@ -204,6 +182,28 @@ def to_native_config(
     return types.GenerateContentConfig(**kwargs)
 
 
+def usage_from_native(
+    usage: types.GenerateContentResponseUsageMetadata | None,
+) -> TokenUsage:
+    """Read Gemini usage metadata; `None` reads as zero.
+
+    Gemini reports thinking (`thoughts_token_count`, billed as output) and the
+    prompt of built-in tool calls (`tool_use_prompt_token_count`, billed as
+    input) apart from the candidate and prompt counts, so both are added.
+    `prompt_token_count` already includes cached content.
+    """
+    if usage is None:
+        return TokenUsage()
+    thoughts = usage.thoughts_token_count or 0
+    return TokenUsage(
+        input_tokens=(usage.prompt_token_count or 0)
+        + (usage.tool_use_prompt_token_count or 0),
+        output_tokens=(usage.candidates_token_count or 0) + thoughts,
+        reasoning_tokens=thoughts,
+        cache_read_tokens=usage.cached_content_token_count or 0,
+    )
+
+
 def from_native_response(
     response: types.GenerateContentResponse, model: str
 ) -> LLMResponse:
@@ -223,15 +223,33 @@ def from_native_response(
         if part.function_call
     ]
 
-    usage = response.usage_metadata
-
     return LLMResponse(
         message=AssistantMessage(content="".join(text_parts), tool_calls=tool_calls),
-        usage=TokenUsage(
-            input_tokens=(usage.prompt_token_count or 0) if usage else 0,
-            output_tokens=(usage.candidates_token_count or 0) if usage else 0,
-        ),
+        usage=usage_from_native(response.usage_metadata),
         model=model,
         finish_reason=to_finish_reason(candidate.finish_reason if candidate else None),
         response_id=response.response_id,
+    )
+
+
+def _thinking_config(config: GoogleGenerationConfig) -> types.ThinkingConfig | None:
+    """Returns the thinking config: the provider budget, else the generic level.
+
+    The generic level is clamped to the `thinking_level` values the model
+    accepts.
+    """
+    if config.thinking_budget is not None:
+        return types.ThinkingConfig(
+            thinking_budget=config.thinking_budget,
+            include_thoughts=config.include_thoughts,
+        )
+    level = config.reasoning_effort
+    if level is None:
+        return None
+    supported = levels_for_model(config.model, _THINKING_LEVELS) or _MINIMAL_TO_HIGH
+    native_level = types.ThinkingLevel(
+        nearest_level("google", level, supported, config.model).upper()
+    )
+    return types.ThinkingConfig(
+        thinking_level=native_level, include_thoughts=config.include_thoughts
     )

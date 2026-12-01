@@ -74,62 +74,6 @@ def build_provider_from_model_string(
     return provider, model
 
 
-def _validate_llm_options(
-    llm_module: ModuleType, llm_options: dict[str, dict[str, Any]]
-) -> None:
-    """Check every `llm_options` entry against its provider's config class.
-
-    Every entry is checked, whether the chain uses its provider or not, so a
-    typo fails at startup instead of when a fallback is first reached. Only
-    the slug and the field name appear in an error, never an option value.
-    """
-    aliases: dict[str, str] = llm_module.PROVIDER_ALIASES
-    for slug, options in llm_options.items():
-        if slug not in aliases:
-            raise ConfigError(
-                f"Unknown LLM provider {slug!r} in llm_options, "
-                f"expected one of {sorted(aliases)}"
-            )
-        try:
-            provider_cls = getattr(llm_module, aliases[slug])
-        except ImportError as exc:
-            raise _missing_llm_extra(slug) from exc
-        provider_cls.validate_options(options)
-
-
-def _missing_llm_extra(slug: str) -> ConfigError:
-    # Every LLM extra in pyproject.toml is named `llm-<slug>`.
-    return ConfigError(
-        f"LLM provider {slug!r} is not installed: install the 'llm-{slug}' extra"
-    )
-
-
-def _build_llm_entry(
-    llm_module: ModuleType, model_string: str, llm_options: dict[str, dict[str, Any]]
-) -> tuple[Any, str]:
-    """Build one chain entry bound to its model and to its provider's `llm_options`."""
-    provider_name, model = parse_model_string(model_string)
-    class_name = llm_module.PROVIDER_ALIASES.get(provider_name, provider_name)
-    slug = next(
-        (s for s, name in llm_module.PROVIDER_ALIASES.items() if name == class_name),
-        provider_name,
-    )
-    try:
-        provider = build_provider(
-            llm_module, provider_name, model=model, options=llm_options.get(slug)
-        )
-    except ImportError as exc:
-        raise _missing_llm_extra(slug) from exc
-    missing_key_env = provider.missing_api_key_env()
-    if missing_key_env is not None:
-        logger.warning(
-            "%s API key is missing: set %s; LLM calls will fail",
-            slug,
-            missing_key_env,
-        )
-    return provider, model
-
-
 def build_llm_with_fallback(settings: Settings) -> tuple[Any, str]:
     """Resolve `settings.default_llm_model` (+ `fallback_llm_models`) into a
     single `BaseLLMProvider`.
@@ -228,24 +172,6 @@ def build_agent(settings: Settings) -> ConversationAgent:
     )
 
 
-async def _build_mcp_client(command: list[str]) -> BaseMCPClient:
-    """Construct a `BaseMCPClient` for a `[command, *args]` entry.
-
-    Imports `StdioMCPClient` lazily, same reason `build_agent` imports
-    `integrations.llm`/etc. inside the function rather than at module scope:
-    it lives behind the optional `tools-mcp` extra (it's the one file that
-    imports the third-party `mcp` SDK, per `integrations/README.md`'s "only
-    integrations/ imports third-party packages" rule), so importing it
-    unconditionally at module level would break `build_agent`/this module
-    for anyone without that extra installed, even if they never configure
-    `mcp_stdio_servers`.
-    """
-    from agent_platform.integrations.mcp.stdio.provider import StdioMCPClient
-
-    executable, *args = command
-    return StdioMCPClient(executable, args)
-
-
 async def build_agent_async(
     settings: Settings,
 ) -> tuple[ConversationAgent, list[BaseMCPClient]]:
@@ -280,6 +206,80 @@ async def build_agent_async(
         raise
 
     return agent, clients
+
+
+def _validate_llm_options(
+    llm_module: ModuleType, llm_options: dict[str, dict[str, Any]]
+) -> None:
+    """Check every `llm_options` entry against its provider's config class.
+
+    Every entry is checked, whether the chain uses its provider or not, so a
+    typo fails at startup instead of when a fallback is first reached. Only
+    the slug and the field name appear in an error, never an option value.
+    """
+    aliases: dict[str, str] = llm_module.PROVIDER_ALIASES
+    for slug, options in llm_options.items():
+        if slug not in aliases:
+            raise ConfigError(
+                f"Unknown LLM provider {slug!r} in llm_options, "
+                f"expected one of {sorted(aliases)}"
+            )
+        try:
+            provider_cls = getattr(llm_module, aliases[slug])
+        except ImportError as exc:
+            raise _missing_llm_extra(slug) from exc
+        provider_cls.validate_options(options)
+
+
+def _missing_llm_extra(slug: str) -> ConfigError:
+    # Every LLM extra in pyproject.toml is named `llm-<slug>`.
+    return ConfigError(
+        f"LLM provider {slug!r} is not installed: install the 'llm-{slug}' extra"
+    )
+
+
+def _build_llm_entry(
+    llm_module: ModuleType, model_string: str, llm_options: dict[str, dict[str, Any]]
+) -> tuple[Any, str]:
+    """Build one chain entry bound to its model and to its provider's `llm_options`."""
+    provider_name, model = parse_model_string(model_string)
+    class_name = llm_module.PROVIDER_ALIASES.get(provider_name, provider_name)
+    slug = next(
+        (s for s, name in llm_module.PROVIDER_ALIASES.items() if name == class_name),
+        provider_name,
+    )
+    try:
+        provider = build_provider(
+            llm_module, provider_name, model=model, options=llm_options.get(slug)
+        )
+    except ImportError as exc:
+        raise _missing_llm_extra(slug) from exc
+    missing_key_env = provider.missing_api_key_env()
+    if missing_key_env is not None:
+        logger.warning(
+            "%s API key is missing: set %s; LLM calls will fail",
+            slug,
+            missing_key_env,
+        )
+    return provider, model
+
+
+async def _build_mcp_client(command: list[str]) -> BaseMCPClient:
+    """Construct a `BaseMCPClient` for a `[command, *args]` entry.
+
+    Imports `StdioMCPClient` lazily, same reason `build_agent` imports
+    `integrations.llm`/etc. inside the function rather than at module scope:
+    it lives behind the optional `tools-mcp` extra (it's the one file that
+    imports the third-party `mcp` SDK, per `integrations/README.md`'s "only
+    integrations/ imports third-party packages" rule), so importing it
+    unconditionally at module level would break `build_agent`/this module
+    for anyone without that extra installed, even if they never configure
+    `mcp_stdio_servers`.
+    """
+    from agent_platform.integrations.mcp.stdio.provider import StdioMCPClient
+
+    executable, *args = command
+    return StdioMCPClient(executable, args)
 
 
 async def _close_clients(clients: list[BaseMCPClient]) -> None:

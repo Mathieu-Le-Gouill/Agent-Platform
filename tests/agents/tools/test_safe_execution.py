@@ -5,6 +5,7 @@ from agent_platform.agents.tools.base import Tool, ToolError
 from agent_platform.agents.tools.safe_execution import safe_call, safe_stream
 from agent_platform.core.errors import ProviderError
 from agent_platform.core.schemas import model_schema
+from agent_platform.core.usage import Usage, UsageLimitExceeded
 
 # ---------------------------------------------------------------------------
 # safe_call
@@ -130,6 +131,35 @@ class TestSafeStream:
         with pytest.raises(ToolError, match="Provider execution failed"):
             async for _ in safe_stream(gen()):
                 pass
+
+
+class TestUsageLimitPassesThrough:
+    def _error(self) -> UsageLimitExceeded:
+        return UsageLimitExceeded(
+            "limit", scope="run", limit_name="request_limit", limit=1, usage=Usage()
+        )
+
+    async def test_safe_call(self):
+        error = self._error()
+
+        async def raises():
+            raise error
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            await safe_call(raises())
+        assert caught.value is error
+
+    async def test_safe_stream(self):
+        error = self._error()
+
+        async def gen():
+            raise error
+            yield  # pragma: no cover
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            async for _ in safe_stream(gen()):
+                pass
+        assert caught.value is error
 
 
 # ---------------------------------------------------------------------------

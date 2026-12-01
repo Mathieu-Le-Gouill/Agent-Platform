@@ -41,6 +41,7 @@ __all__ = [
     "from_native_response",
     "to_native_messages",
     "to_native_params",
+    "usage_from_native",
 ]
 
 logger = logging.getLogger(__name__)
@@ -193,6 +194,107 @@ def to_native_messages(prompt: Prompt) -> tuple[str | None, list[dict[str, Any]]
     return ("\n\n".join(system_parts) if system_parts else None, messages)
 
 
+def to_native_params(
+    config: AnthropicGenerationConfig, *, has_tools: bool = False
+) -> dict[str, Any]:
+    params: dict[str, Any] = _sampling_params(config)
+    if config.stop_sequences:
+        params["stop_sequences"] = config.stop_sequences
+    params["max_tokens"] = config.max_tokens or _DEFAULT_MAX_TOKENS
+    if config.parallel_tool_calls is not None and has_tools:
+        params["tool_choice"] = {
+            "type": "auto",
+            "disable_parallel_tool_use": not config.parallel_tool_calls,
+        }
+
+    output_config: dict[str, Any] = {}
+    effort = _effort(config)
+    if effort is not None:
+        output_config["effort"] = effort
+
+    if config.cache_control:
+        # Native top-level cache_control param on messages.create, no more
+        # model_kwargs pass-through hack required by LangChain's ChatAnthropic.
+        params["cache_control"] = {"type": "ephemeral"}
+
+    match config.response_format:
+        case ResponseFormat.TEXT:
+            pass
+        case ResponseFormat.JSON:
+            # Anthropic's native structured-output mode (`output_config.format`)
+            # only has a `json_schema` variant, no schema-less "json_object"
+            # mode like OpenAI/Mistral; raise instead of silently ignoring the
+            # request, since there's no way to honor it.
+            raise ValueError(
+                "Anthropic has no native schema-less JSON response format; "
+                "use JSON_SCHEMA with an explicit json_schema instead"
+            )
+        case ResponseFormat.JSON_SCHEMA:
+            if config.json_schema is None:
+                raise ValueError(
+                    "json_schema is required for JSON_SCHEMA response format"
+                )
+            output_config["format"] = {
+                "type": "json_schema",
+                "schema": _output_schema(config.json_schema),
+            }
+
+    if output_config:
+        params["output_config"] = output_config
+
+    params.update(config.extra_params)
+    return params
+
+
+def usage_from_native(usage: Any, previous: TokenUsage | None = None) -> TokenUsage:
+    """Read an Anthropic `Usage`, or a stream's `MessageDeltaUsage` on top of `previous`.
+
+    The API's `input_tokens` counts only the tokens after the last cache
+    breakpoint; cache reads and writes are billed input too, so they are
+    added. A stream delta carries cumulative counts and leaves a field `None`
+    when it did not change, so a `None` keeps the value from `previous`.
+    """
+    prev = previous or TokenUsage()
+
+    def read(name: str, fallback: int) -> int:
+        value = getattr(usage, name, None)
+        return fallback if value is None else value
+
+    cache_read = read("cache_read_input_tokens", prev.cache_read_tokens)
+    cache_write = read("cache_creation_input_tokens", prev.cache_write_tokens)
+    uncached = read(
+        "input_tokens",
+        prev.input_tokens - prev.cache_read_tokens - prev.cache_write_tokens,
+    )
+    details = getattr(usage, "output_tokens_details", None)
+    thinking = getattr(details, "thinking_tokens", None)
+    return TokenUsage(
+        input_tokens=uncached + cache_read + cache_write,
+        output_tokens=read("output_tokens", prev.output_tokens),
+        reasoning_tokens=prev.reasoning_tokens if thinking is None else thinking,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+    )
+
+
+def from_native_response(response: Message, model: str) -> LLMResponse:
+    tool_calls = [
+        ToolCall(id=block.id, name=block.name, arguments=block.input)
+        for block in response.content
+        if block.type == "tool_use"
+    ]
+
+    content = "".join(block.text for block in response.content if block.type == "text")
+
+    return LLMResponse(
+        message=AssistantMessage(content=content, tool_calls=tool_calls),
+        usage=usage_from_native(response.usage),
+        model=model,
+        finish_reason=to_finish_reason(response.stop_reason),
+        response_id=response.id,
+    )
+
+
 def _effort(config: AnthropicGenerationConfig) -> str | None:
     """Returns the `output_config.effort` value: the provider field, else the generic level.
 
@@ -260,78 +362,3 @@ def _output_schema(schema: dict[str, Any]) -> dict[str, Any]:
         return transform_schema(schema)
     except ValueError:
         return schema
-
-
-def to_native_params(
-    config: AnthropicGenerationConfig, *, has_tools: bool = False
-) -> dict[str, Any]:
-    params: dict[str, Any] = _sampling_params(config)
-    if config.stop_sequences:
-        params["stop_sequences"] = config.stop_sequences
-    params["max_tokens"] = config.max_tokens or _DEFAULT_MAX_TOKENS
-    if config.parallel_tool_calls is not None and has_tools:
-        params["tool_choice"] = {
-            "type": "auto",
-            "disable_parallel_tool_use": not config.parallel_tool_calls,
-        }
-
-    output_config: dict[str, Any] = {}
-    effort = _effort(config)
-    if effort is not None:
-        output_config["effort"] = effort
-
-    if config.cache_control:
-        # Native top-level cache_control param on messages.create, no more
-        # model_kwargs pass-through hack required by LangChain's ChatAnthropic.
-        params["cache_control"] = {"type": "ephemeral"}
-
-    match config.response_format:
-        case ResponseFormat.TEXT:
-            pass
-        case ResponseFormat.JSON:
-            # Anthropic's native structured-output mode (`output_config.format`)
-            # only has a `json_schema` variant, no schema-less "json_object"
-            # mode like OpenAI/Mistral; raise instead of silently ignoring the
-            # request, since there's no way to honor it.
-            raise ValueError(
-                "Anthropic has no native schema-less JSON response format; "
-                "use JSON_SCHEMA with an explicit json_schema instead"
-            )
-        case ResponseFormat.JSON_SCHEMA:
-            if config.json_schema is None:
-                raise ValueError(
-                    "json_schema is required for JSON_SCHEMA response format"
-                )
-            output_config["format"] = {
-                "type": "json_schema",
-                "schema": _output_schema(config.json_schema),
-            }
-
-    if output_config:
-        params["output_config"] = output_config
-
-    params.update(config.extra_params)
-    return params
-
-
-def from_native_response(response: Message, model: str) -> LLMResponse:
-    tool_calls = [
-        ToolCall(id=block.id, name=block.name, arguments=block.input)
-        for block in response.content
-        if block.type == "tool_use"
-    ]
-
-    content = "".join(block.text for block in response.content if block.type == "text")
-
-    usage = response.usage
-
-    return LLMResponse(
-        message=AssistantMessage(content=content, tool_calls=tool_calls),
-        usage=TokenUsage(
-            input_tokens=usage.input_tokens,
-            output_tokens=usage.output_tokens,
-        ),
-        model=model,
-        finish_reason=to_finish_reason(response.stop_reason),
-        response_id=response.id,
-    )

@@ -10,10 +10,6 @@ from agent_platform.core.schemas.chunk import AudioChunk
 from agent_platform.core.schemas.span import SampleSpan
 
 
-def _ms_to_samples(ms: int, sample_rate: int) -> int:
-    return ms * sample_rate // 1000
-
-
 class FrameBasedVAD(BaseVAD[ConfigT], Generic[ConfigT]):
     """Runs `_is_speech` on each frame and turns the speech/silence sequence
     into padded spans. Subclasses supply `_is_speech`, `_default_config` and,
@@ -121,3 +117,7 @@ class FrameBasedVAD(BaseVAD[ConfigT], Generic[ConfigT]):
         state.last_speech_end = chunk.end
 
         return span
+
+
+def _ms_to_samples(ms: int, sample_rate: int) -> int:
+    return ms * sample_rate // 1000

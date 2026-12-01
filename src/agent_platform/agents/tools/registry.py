@@ -29,6 +29,7 @@ from agent_platform.core.schemas.message import (
     ToolMessage,
     ToolResult,
 )
+from agent_platform.core.usage import UsageLimitExceeded
 
 logger = logging.getLogger(__name__)
 
@@ -40,58 +41,6 @@ def is_tool_validation_error(message: ToolMessage) -> bool:
         message.result.is_error
         and message.metadata.get(TOOL_CALL_VALIDATION_ERROR_KEY) is True
     )
-
-
-def _jsonable(value: Any) -> Any:
-    """Return `value` with pydantic models dumped, containers walked and every
-    `bytes` replaced by a `<N bytes>` placeholder, so binary payloads never
-    reach the conversation."""
-    if isinstance(value, bytes):
-        return f"<{len(value)} bytes>"
-    if isinstance(value, BaseModel):
-        return _jsonable(value.model_dump())
-    if isinstance(value, dict):
-        return {str(k): _jsonable(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_jsonable(v) for v in value]
-    return value
-
-
-def _serialize_result(raw: Any, max_chars: int | None) -> str:
-    """Render a tool result as message content: `""` for `None`, a `str` as is,
-    anything else as JSON (`str()` for what JSON cannot encode). Content longer
-    than `max_chars` is cut, with a marker naming the original length."""
-    if raw is None:
-        content = ""
-    elif isinstance(raw, str):
-        content = raw
-    else:
-        content = json.dumps(_jsonable(raw), default=str, ensure_ascii=False)
-    if max_chars is not None and len(content) > max_chars:
-        return (
-            f"{content[:max_chars]}\n[truncated: result was {len(content)} characters]"
-        )
-    return content
-
-
-def _call_context(call: ToolCall) -> ToolCallContext:
-    return ToolCallContext(
-        tool_name=call.name, idempotency_key=idempotency_key_for(call.id)
-    )
-
-
-async def _astream_in_call_context(tool: Tool, call: ToolCall) -> AsyncIterator[str]:
-    """Yield the tool's deltas, with the call context bound only while the
-    tool's generator advances, so the consumer holding a delta never sees it."""
-    stream = aiter(tool.astream(**call.arguments))
-    context = _call_context(call)
-    while True:
-        try:
-            with bind_tool_call(context):
-                delta = await anext(stream)
-        except StopAsyncIteration:
-            return
-        yield delta
 
 
 class ToolRegistry:
@@ -216,7 +165,8 @@ class ToolRegistry:
                     raw = await self.resolve_call(call)
                     content = _serialize_result(raw, self._max_result_chars)
                     is_error = False
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, UsageLimitExceeded):
+                    # A passed limit stops the run, not just this tool call.
                     raise
                 except ToolCallValidationError as exc:
                     logger.info("Tool call '%s' failed argument validation", call.name)
@@ -267,7 +217,8 @@ class ToolRegistry:
                         streamed.append(delta)
                         yield ToolStreamChunk(tool_call_id=call.id, delta=delta)
                     yield ToolStreamChunk(tool_call_id=call.id, delta="", is_final=True)
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, UsageLimitExceeded):
+                    # A passed limit stops the run, not just this tool call.
                     raise
                 except ToolCallValidationError as exc:
                     logger.info("Tool call '%s' failed argument validation", call.name)
@@ -303,3 +254,55 @@ class ToolRegistry:
 
     def __iter__(self):
         return iter(self._tools.values())
+
+
+def _jsonable(value: Any) -> Any:
+    """Return `value` with pydantic models dumped, containers walked and every
+    `bytes` replaced by a `<N bytes>` placeholder, so binary payloads never
+    reach the conversation."""
+    if isinstance(value, bytes):
+        return f"<{len(value)} bytes>"
+    if isinstance(value, BaseModel):
+        return _jsonable(value.model_dump())
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    return value
+
+
+def _serialize_result(raw: Any, max_chars: int | None) -> str:
+    """Render a tool result as message content: `""` for `None`, a `str` as is,
+    anything else as JSON (`str()` for what JSON cannot encode). Content longer
+    than `max_chars` is cut, with a marker naming the original length."""
+    if raw is None:
+        content = ""
+    elif isinstance(raw, str):
+        content = raw
+    else:
+        content = json.dumps(_jsonable(raw), default=str, ensure_ascii=False)
+    if max_chars is not None and len(content) > max_chars:
+        return (
+            f"{content[:max_chars]}\n[truncated: result was {len(content)} characters]"
+        )
+    return content
+
+
+def _call_context(call: ToolCall) -> ToolCallContext:
+    return ToolCallContext(
+        tool_name=call.name, idempotency_key=idempotency_key_for(call.id)
+    )
+
+
+async def _astream_in_call_context(tool: Tool, call: ToolCall) -> AsyncIterator[str]:
+    """Yield the tool's deltas, with the call context bound only while the
+    tool's generator advances, so the consumer holding a delta never sees it."""
+    stream = aiter(tool.astream(**call.arguments))
+    context = _call_context(call)
+    while True:
+        try:
+            with bind_tool_call(context):
+                delta = await anext(stream)
+        except StopAsyncIteration:
+            return
+        yield delta

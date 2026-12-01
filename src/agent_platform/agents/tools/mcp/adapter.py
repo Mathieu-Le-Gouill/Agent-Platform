@@ -20,30 +20,6 @@ _JSON_SCHEMA_TYPES: dict[str, type] = {
 }
 
 
-def _input_schema_from_json_schema(
-    tool_name: str, schema: dict[str, Any]
-) -> type[BaseModel]:
-    """Build a Pydantic model from an MCP tool's raw JSON Schema.
-
-    Covers the common case (a flat `object` schema with primitive/array/object
-    typed properties), since that's what MCP tool schemas are in practice; an
-    unrecognized `type` falls back to `Any` rather than raising, so an unusual
-    schema still produces a usable (permissive) model instead of blocking
-    registration.
-    """
-    properties: dict[str, Any] = schema.get("properties", {})
-    required = set(schema.get("required", []))
-    fields: dict[str, Any] = {}
-    for field_name, field_schema in properties.items():
-        python_type = _JSON_SCHEMA_TYPES.get(field_schema.get("type"), Any)
-        if field_name in required:
-            fields[field_name] = (python_type, ...)
-        else:
-            fields[field_name] = (python_type | None, None)
-    model_name = "".join(part.title() for part in tool_name.split("_")) + "Input"
-    return create_model(model_name, **fields)
-
-
 class MCPToolAdapter(Tool):
     """Exposes one MCP server tool as a platform `Tool`.
 
@@ -71,3 +47,27 @@ class MCPToolAdapter(Tool):
             self._client.call_tool(self._spec.name, kwargs),
             f"MCP tool '{self._spec.name}' execution failed",
         )
+
+
+def _input_schema_from_json_schema(
+    tool_name: str, schema: dict[str, Any]
+) -> type[BaseModel]:
+    """Build a Pydantic model from an MCP tool's raw JSON Schema.
+
+    Covers the common case (a flat `object` schema with primitive/array/object
+    typed properties), since that's what MCP tool schemas are in practice; an
+    unrecognized `type` falls back to `Any` rather than raising, so an unusual
+    schema still produces a usable (permissive) model instead of blocking
+    registration.
+    """
+    properties: dict[str, Any] = schema.get("properties", {})
+    required = set(schema.get("required", []))
+    fields: dict[str, Any] = {}
+    for field_name, field_schema in properties.items():
+        python_type = _JSON_SCHEMA_TYPES.get(field_schema.get("type"), Any)
+        if field_name in required:
+            fields[field_name] = (python_type, ...)
+        else:
+            fields[field_name] = (python_type | None, None)
+    model_name = "".join(part.title() for part in tool_name.split("_")) + "Input"
+    return create_model(model_name, **fields)

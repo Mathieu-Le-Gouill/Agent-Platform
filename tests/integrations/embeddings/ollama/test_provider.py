@@ -15,8 +15,10 @@ from agent_platform.integrations.embeddings.ollama.provider import (
 )
 
 
-def _embed_response(vectors: list[list[float]]) -> SimpleNamespace:
-    return SimpleNamespace(embeddings=vectors)
+def _embed_response(
+    vectors: list[list[float]], prompt_eval_count: int | None = 7
+) -> SimpleNamespace:
+    return SimpleNamespace(embeddings=vectors, prompt_eval_count=prompt_eval_count)
 
 
 class TestOllamaEmbeddingProviderConstruction:
@@ -115,8 +117,23 @@ class TestOllamaEmbedDocument:
         assert len(response) == 2
         assert response.embeddings[0].id == uid1
         assert response.embeddings[0].to_list() == [0.1, 0.2]
+        assert response.input_tokens == 7
         _, kwargs = mock_client.embed.call_args
         assert kwargs["input"] == ["hello", "world"]
+
+    def test_a_missing_prompt_eval_count_reports_none(self, mocker):
+        mock_client_cls = mocker.patch(
+            "agent_platform.integrations.embeddings.ollama.provider.Client"
+        )
+        mock_client_cls.return_value.embed.return_value = _embed_response(
+            [[0.1]], prompt_eval_count=None
+        )
+
+        response = OllamaEmbeddingProvider().embed_query(
+            "hi", config=OllamaEmbeddingConfig()
+        )
+
+        assert response.input_tokens is None
 
     def test_empty_list(self, mocker):
         mock_client_cls = mocker.patch(

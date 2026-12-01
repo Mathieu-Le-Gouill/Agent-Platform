@@ -14,10 +14,6 @@ from agent_platform.integrations.clustering.mappers import (
 )
 
 
-def _label_with_noise(label: int) -> str:
-    return cluster_label(label) if label >= 0 else "noise"
-
-
 class HDBSCANClusterer(BaseClusteringAlgorithm[HDBSCANConfig]):
     def _default_config(self) -> HDBSCANConfig:
         return HDBSCANConfig()
@@ -48,3 +44,7 @@ class HDBSCANClusterer(BaseClusteringAlgorithm[HDBSCANConfig]):
         probabilities = getattr(clusterer, "probabilities_", None)
 
         return build_result(items, labels, probabilities, label_name=_label_with_noise)
+
+
+def _label_with_noise(label: int) -> str:
+    return cluster_label(label) if label >= 0 else "noise"

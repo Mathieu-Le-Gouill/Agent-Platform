@@ -42,6 +42,7 @@ from agent_platform.integrations.llm.google.mappers import (
     from_native_response,
     to_native_config,
     to_native_contents,
+    usage_from_native,
 )
 
 if TYPE_CHECKING:
@@ -176,8 +177,15 @@ class GoogleLLM(
                 contents=contents,
                 config=native_config,
             )
-            async for chunk in events:
-                if chunk.candidates:
+            # Read each chunk's usage before yielding its parts, so a stream
+            # that stops early still records what was billed so far.
+            finished = False
+            try:
+                async for chunk in events:
+                    if chunk.usage_metadata is not None:
+                        usage = usage_from_native(chunk.usage_metadata)
+                    if not chunk.candidates:
+                        continue
                     candidate = chunk.candidates[0]
                     if candidate.finish_reason is not None:
                         raw_finish_reason = candidate.finish_reason
@@ -203,10 +211,9 @@ class GoogleLLM(
                                 ],
                             )
                             tool_call_count += 1
-                if chunk.usage_metadata is not None:
-                    usage = TokenUsage(
-                        input_tokens=chunk.usage_metadata.prompt_token_count or 0,
-                        output_tokens=chunk.usage_metadata.candidates_token_count or 0,
-                    )
 
-            yield self._end_stream(call, usage, to_finish_reason(raw_finish_reason))
+                finished = True
+                yield self._end_stream(call, usage, to_finish_reason(raw_finish_reason))
+            finally:
+                if not finished:
+                    self._record_unfinished_stream(usage, resolved)

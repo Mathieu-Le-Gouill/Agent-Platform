@@ -56,18 +56,6 @@ _translate_delete = functools.partial(
 )
 
 
-def _parse_url(url: str) -> tuple[str, int, bool]:
-    secure = url.startswith("https")
-    remainder = url.split("://", 1)[-1]
-    if ":" in remainder:
-        host, port_str = remainder.rsplit(":", 1)
-        port = int(port_str.split("/")[0])
-    else:
-        host = remainder.split("/")[0]
-        port = 443 if secure else 80
-    return host, port, secure
-
-
 class WeaviateStore(BaseVectorStore[WeaviateConfig]):
     def __init__(
         self,
@@ -252,3 +240,15 @@ class WeaviateStore(BaseVectorStore[WeaviateConfig]):
             ]
         finally:
             await client.close()
+
+
+def _parse_url(url: str) -> tuple[str, int, bool]:
+    secure = url.startswith("https")
+    remainder = url.split("://", 1)[-1]
+    if ":" in remainder:
+        host, port_str = remainder.rsplit(":", 1)
+        port = int(port_str.split("/")[0])
+    else:
+        host = remainder.split("/")[0]
+        port = 443 if secure else 80
+    return host, port, secure

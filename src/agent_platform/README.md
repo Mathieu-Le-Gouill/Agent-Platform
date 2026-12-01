@@ -58,7 +58,8 @@ All models are `pydantic.BaseModel`. Frozen where appropriate.
 | `chunk.py` | `Chunk` hierarchy, `TextChunk`, `AudioChunk`, `VideoChunk` |
 | `message.py` | Chat messages, `SystemMessage`, `UserMessage`, `AssistantMessage`, `ToolMessage`, `ToolCall`, `ToolResult`, `Prompt` |
 | `conversation.py` | `Utterance` (speaker, text, timestamps, confidence), `Transcript` |
-| `conversation_record.py` | `ConversationRecord`: the messages and cumulative `TokenUsage` a `ConversationAgent` persists, with its format version |
+| `conversation_record.py` | `ConversationRecord`: the messages and cumulative `Usage` a `ConversationAgent` persists, with its format version (2; format 1 stored only a `TokenUsage` and is upgraded on load) |
+| `usage.py` | `Usage`: billed `TokenUsage`, model responses, tool calls and embedding tokens of one usage scope (see `core/usage.py`) |
 | `embedding.py` | `Embedding` with vector, norm, dimension helpers |
 | `score.py` | `Score` with kind, bounds, normalization |
 | `token.py` | `TokenUsage` with addition, total |
@@ -137,3 +138,5 @@ so this is the only code needed, no new registry, no per-domain dict.
 | Issue | Location | Status |
 |---|---|---|
 | No graph-level parallel edges (one node at a time; concurrency only inside a node via `fan_out`) | `workflows/graph.py` | Tracked in `workflows/README.md` |
+| Usage limits are a soft cap; non-token billed services, unreported usage and host-written providers escape them | `core/usage.py` | Known limits in `core/README.md` |
+| Two usage accounting paths: `Agent.token_usage` (returned by `/chat`, the agent's own calls) vs `ConversationAgent.usage` (every call of the turn) | `core/token_usage.py`, `core/usage.py` | Follow-up: expose `usage` in the API or merge the aggregator into the scopes |

@@ -1,3 +1,4 @@
+import contextvars
 from dataclasses import dataclass
 from typing import Annotated
 
@@ -181,3 +182,15 @@ class TestCurrent:
                 raise ValueError("boom")
 
         assert current(Job) is None
+
+    def test_the_stack_unwinds_when_closed_from_another_context(self):
+        # The event loop's finalizer closes an abandoned async generator in a
+        # task of its own, so the block exits in a copy of the opening context.
+        opening = contextvars.copy_context()
+        block = observe(Job(kind="index"))
+        opening.run(block.__enter__)
+        closing = opening.copy()
+
+        closing.run(block.__exit__, None, None, None)
+
+        assert closing.run(current, Job) is None

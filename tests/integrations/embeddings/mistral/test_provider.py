@@ -21,9 +21,12 @@ def _creds(key: str = "mk-test") -> MistralCredentials:
     return MistralCredentials(api_key=SecretStr(key))
 
 
-def _embeddings_response(vectors: list[list[float]]) -> SimpleNamespace:
+def _embeddings_response(
+    vectors: list[list[float]], prompt_tokens: int = 7
+) -> SimpleNamespace:
     return SimpleNamespace(
-        data=[SimpleNamespace(embedding=v, index=i) for i, v in enumerate(vectors)]
+        data=[SimpleNamespace(embedding=v, index=i) for i, v in enumerate(vectors)],
+        usage=SimpleNamespace(prompt_tokens=prompt_tokens, total_tokens=prompt_tokens),
     )
 
 
@@ -135,6 +138,7 @@ class TestMistralEmbedDocument:
         assert len(response) == 2
         assert response.embeddings[0].id == uid1
         assert response.embeddings[0].to_list() == [0.1, 0.2]
+        assert response.input_tokens == 7
         _, kwargs = mock_client.embeddings.create.call_args
         assert kwargs["inputs"] == ["hello", "world"]
 

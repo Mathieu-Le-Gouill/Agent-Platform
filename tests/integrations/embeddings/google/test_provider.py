@@ -50,6 +50,7 @@ class TestGoogleEmbedSync:
         result = provider.embed_document([TextChunk(text="hi", index=0)])
 
         assert result.embeddings[0].vector == (0.1, 0.2)
+        assert result.input_tokens is None
 
     def test_embed_sync_forwards_dimensions(self, mocker):
         mock_client_cls = mocker.patch(

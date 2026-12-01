@@ -12,8 +12,11 @@ from agent_platform.core.schemas.embedding import Embedding
 
 
 class _FakeEmbeddingProvider(BaseEmbeddingProvider):
-    def __init__(self) -> None:
+    """Bills one token per text, or reports nothing when `reports_tokens` is off."""
+
+    def __init__(self, reports_tokens: bool = True) -> None:
         self.batches: list[list[TextChunk]] = []
+        self._reports_tokens = reports_tokens
 
     def embed_document(self, items, config=None):
         raise NotImplementedError
@@ -23,6 +26,7 @@ class _FakeEmbeddingProvider(BaseEmbeddingProvider):
         return EmbeddingResponse(
             embeddings=[Embedding(vector=(float(len(c.text)),)) for c in items],
             model="fake-model",
+            input_tokens=len(items) if self._reports_tokens else None,
         )
 
     def embed_query(self, query, config=None):
@@ -60,6 +64,18 @@ async def test_splits_into_multiple_batches_over_limit():
 
     assert [len(b) for b in backend.batches] == [2, 2, 1]
     assert len(response.embeddings) == 5
+    assert response.input_tokens == 5
+
+
+@pytest.mark.asyncio
+async def test_input_tokens_stay_unreported_when_no_batch_reports_them():
+    embedder = Embedder(_FakeEmbeddingProvider(reports_tokens=False))
+
+    response = await embedder.arun(
+        EmbedderInput(_chunks(3), EmbeddingConfig(batch_size=2))
+    )
+
+    assert response.input_tokens is None
 
 
 @pytest.mark.asyncio
