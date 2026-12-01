@@ -160,25 +160,6 @@ def to_native_params(
     return params
 
 
-def _closed_schema(node: Any) -> Any:
-    """Return a copy of a JSON schema with `additionalProperties: false` on every object.
-
-    Mistral's strict mode expects closed objects: its SDK helper
-    `mistralai.extra.response_format_from_pydantic_model` applies the same
-    rule. Unlike OpenAI's strict mode, fields with a default stay optional,
-    so `required` is left as is. An object that already sets
-    `additionalProperties` (a `dict[str, X]` field) keeps its value schema.
-    """
-    if isinstance(node, dict):
-        closed = {key: _closed_schema(value) for key, value in node.items()}
-        if closed.get("type") == "object":
-            closed.setdefault("additionalProperties", False)
-        return closed
-    if isinstance(node, list):
-        return [_closed_schema(value) for value in node]
-    return node
-
-
 def from_native_response(response: ChatCompletionResponse, model: str) -> LLMResponse:
     message = response.choices[0].message
 
@@ -211,3 +192,22 @@ def from_native_response(response: ChatCompletionResponse, model: str) -> LLMRes
         finish_reason=to_finish_reason(response.choices[0].finish_reason),
         response_id=response.id,
     )
+
+
+def _closed_schema(node: Any) -> Any:
+    """Return a copy of a JSON schema with `additionalProperties: false` on every object.
+
+    Mistral's strict mode expects closed objects: its SDK helper
+    `mistralai.extra.response_format_from_pydantic_model` applies the same
+    rule. Unlike OpenAI's strict mode, fields with a default stay optional,
+    so `required` is left as is. An object that already sets
+    `additionalProperties` (a `dict[str, X]` field) keeps its value schema.
+    """
+    if isinstance(node, dict):
+        closed = {key: _closed_schema(value) for key, value in node.items()}
+        if closed.get("type") == "object":
+            closed.setdefault("additionalProperties", False)
+        return closed
+    if isinstance(node, list):
+        return [_closed_schema(value) for value in node]
+    return node

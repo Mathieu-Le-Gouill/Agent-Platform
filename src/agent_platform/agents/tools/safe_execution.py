@@ -10,16 +10,6 @@ from agent_platform.core.usage import UsageLimitExceeded
 ResultT = TypeVar("ResultT")
 
 
-def _wrap(exc: Exception, error_message: str) -> ToolError:
-    """Wrap `exc` in a `ToolError` that keeps the cause's `retryable`.
-
-    Only a `PlatformError` cause says whether a retry can help; any other
-    error is a bug or an unknown failure, so it is not retryable.
-    """
-    retryable = isinstance(exc, PlatformError) and exc.retryable
-    return ToolError(f"{error_message}: {exc}", retryable=retryable)
-
-
 async def safe_call(
     coro: Coroutine[Any, Any, ResultT],
     error_message: str = "Provider execution failed",
@@ -43,3 +33,13 @@ async def safe_stream(
         raise
     except Exception as exc:
         raise _wrap(exc, error_message) from exc
+
+
+def _wrap(exc: Exception, error_message: str) -> ToolError:
+    """Wrap `exc` in a `ToolError` that keeps the cause's `retryable`.
+
+    Only a `PlatformError` cause says whether a retry can help; any other
+    error is a bug or an unknown failure, so it is not retryable.
+    """
+    retryable = isinstance(exc, PlatformError) and exc.retryable
+    return ToolError(f"{error_message}: {exc}", retryable=retryable)

@@ -13,39 +13,6 @@ from agent_platform.core.schemas.document import AudioDocument
 from agent_platform.core.schemas.enums import AudioFormat, DataType
 
 
-def _to_numpy_dtype(sample_type: DataType) -> type[np.generic] | None:
-    import numpy as np
-
-    match sample_type:
-        case DataType.INT16:
-            return np.int16
-        case DataType.FLOAT32:
-            return np.float32
-        case DataType.INT8:
-            return np.int8
-        case DataType.UINT8:
-            return np.uint8
-
-
-def _from_numpy_dtype(dtype: np.dtype) -> DataType:
-    import numpy as np
-
-    match dtype:
-        case np.int16:
-            return DataType.INT16
-        case np.int8:
-            return DataType.INT8
-        case np.uint8:
-            return DataType.UINT8
-        case np.float32:
-            return DataType.FLOAT32
-        case np.float64:
-            # no dedicated FLOAT64 variant; float64 arrays are represented as FLOAT32
-            return DataType.FLOAT32
-        case _:
-            raise ValueError(f"Unsupported numpy dtype: {dtype}")
-
-
 class AudioIO:
     @staticmethod
     def from_file(file_path: str) -> AudioDocument:
@@ -106,3 +73,36 @@ class AudioIO:
     @staticmethod
     def to_base64(segment: AudioChunk) -> str:
         return base64.b64encode(segment.data).decode("utf-8")
+
+
+def _to_numpy_dtype(sample_type: DataType) -> type[np.generic] | None:
+    import numpy as np
+
+    match sample_type:
+        case DataType.INT16:
+            return np.int16
+        case DataType.FLOAT32:
+            return np.float32
+        case DataType.INT8:
+            return np.int8
+        case DataType.UINT8:
+            return np.uint8
+
+
+def _from_numpy_dtype(dtype: np.dtype) -> DataType:
+    import numpy as np
+
+    match dtype:
+        case np.int16:
+            return DataType.INT16
+        case np.int8:
+            return DataType.INT8
+        case np.uint8:
+            return DataType.UINT8
+        case np.float32:
+            return DataType.FLOAT32
+        case np.float64:
+            # no dedicated FLOAT64 variant; float64 arrays are represented as FLOAT32
+            return DataType.FLOAT32
+        case _:
+            raise ValueError(f"Unsupported numpy dtype: {dtype}")

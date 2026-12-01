@@ -84,6 +84,61 @@ def parse_retry_after(value: str | None) -> float | None:
     return max(0.0, (when - datetime.now(UTC)).total_seconds())
 
 
+def translate_sdk_error(
+    exc: Exception,
+    *,
+    operation: str | None = None,
+    transient_types: tuple[type[BaseException], ...] = (),
+    retry_statuses: frozenset[int] | None = None,
+) -> PlatformError:
+    """Return the platform error for a vendor SDK failure.
+
+    A `PlatformError` is returned as is. Otherwise the error is retryable
+    when its HTTP status (read from the error or its cause chain, where a gRPC
+    status counts as the HTTP status of the same meaning) is transient, when the SDK says so (`should_retry`),
+    or when it or its cause is a timeout or a connection error (builtin, in
+    `transient_types`, or a class of a known SDK). With `retry_statuses`, only
+    a status in that set is retryable: use it where a failure after the
+    request left may mean the work was done, such as an image generation.
+
+    The code is `provider_unavailable` for a retryable failure or a connection
+    error, `provider_bad_request` for any other failure that carries a status,
+    and none for an error with no status, such as a local bug, which the API
+    then serves as an internal error.
+
+    Args:
+        operation: Prefix of the message, naming what was attempted.
+        transient_types: Extra exception types that mean a connection failure.
+        retry_statuses: The only statuses worth a retry, or `None` for the
+            default rule.
+    """
+    if isinstance(exc, PlatformError):
+        return exc
+    status = next((s for s in map(_status_of, _chain(exc)) if s is not None), None)
+    connection_error = _is_connection_error(exc, transient_types)
+    if retry_statuses is None:
+        retryable = (
+            is_transient_status(status)
+            or getattr(exc, "should_retry", False) is True
+            or connection_error
+        )
+    else:
+        retryable = status in retry_statuses
+    if retryable or connection_error:
+        code: str | None = "provider_unavailable"
+    elif status is not None:
+        code = "provider_bad_request"
+    else:
+        code = None
+    message = f"{operation}: {exc}" if operation else str(exc)
+    return ProviderError(
+        message,
+        code=code,
+        retryable=retryable,
+        retry_after=_retry_after_of(exc),
+    )
+
+
 @functools.cache
 def _optional_connection_types() -> tuple[type[BaseException], ...]:
     found: list[type[BaseException]] = []
@@ -172,58 +227,3 @@ def _is_connection_error(
         *_optional_connection_types(),
     )
     return any(isinstance(link, kinds) for link in _chain(exc))
-
-
-def translate_sdk_error(
-    exc: Exception,
-    *,
-    operation: str | None = None,
-    transient_types: tuple[type[BaseException], ...] = (),
-    retry_statuses: frozenset[int] | None = None,
-) -> PlatformError:
-    """Return the platform error for a vendor SDK failure.
-
-    A `PlatformError` is returned as is. Otherwise the error is retryable
-    when its HTTP status (read from the error or its cause chain, where a gRPC
-    status counts as the HTTP status of the same meaning) is transient, when the SDK says so (`should_retry`),
-    or when it or its cause is a timeout or a connection error (builtin, in
-    `transient_types`, or a class of a known SDK). With `retry_statuses`, only
-    a status in that set is retryable: use it where a failure after the
-    request left may mean the work was done, such as an image generation.
-
-    The code is `provider_unavailable` for a retryable failure or a connection
-    error, `provider_bad_request` for any other failure that carries a status,
-    and none for an error with no status, such as a local bug, which the API
-    then serves as an internal error.
-
-    Args:
-        operation: Prefix of the message, naming what was attempted.
-        transient_types: Extra exception types that mean a connection failure.
-        retry_statuses: The only statuses worth a retry, or `None` for the
-            default rule.
-    """
-    if isinstance(exc, PlatformError):
-        return exc
-    status = next((s for s in map(_status_of, _chain(exc)) if s is not None), None)
-    connection_error = _is_connection_error(exc, transient_types)
-    if retry_statuses is None:
-        retryable = (
-            is_transient_status(status)
-            or getattr(exc, "should_retry", False) is True
-            or connection_error
-        )
-    else:
-        retryable = status in retry_statuses
-    if retryable or connection_error:
-        code: str | None = "provider_unavailable"
-    elif status is not None:
-        code = "provider_bad_request"
-    else:
-        code = None
-    message = f"{operation}: {exc}" if operation else str(exc)
-    return ProviderError(
-        message,
-        code=code,
-        retryable=retryable,
-        retry_after=_retry_after_of(exc),
-    )

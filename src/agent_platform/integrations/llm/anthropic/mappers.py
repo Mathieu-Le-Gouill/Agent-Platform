@@ -194,75 +194,6 @@ def to_native_messages(prompt: Prompt) -> tuple[str | None, list[dict[str, Any]]
     return ("\n\n".join(system_parts) if system_parts else None, messages)
 
 
-def _effort(config: AnthropicGenerationConfig) -> str | None:
-    """Returns the `output_config.effort` value: the provider field, else the generic level.
-
-    The provider field is sent unchecked. The generic level is clamped to the
-    levels the model accepts; a model without effort support gets none.
-    """
-    if config.effort is not None:
-        return config.effort
-    level = config.reasoning_effort
-    if level is None:
-        return None
-    model = config.model
-    if model.lower().startswith(_NO_EFFORT_MODEL_PREFIXES):
-        logger.warning("reasoning_effort is ignored: %r does not support effort", model)
-        return None
-    supported = levels_for_model(model, _EFFORT_LEVELS) or _DEFAULT_EFFORT_LEVELS
-    return nearest_level("anthropic", level, supported, model)
-
-
-def _sampling_params(config: AnthropicGenerationConfig) -> dict[str, Any]:
-    """Returns the sampling parameters the model accepts; each one dropped is logged.
-
-    Only the parameter names and the model id are logged, never the values.
-    """
-    model = config.model
-    params = {
-        name: value
-        for name, value in (
-            ("temperature", config.temperature),
-            ("top_p", config.top_p),
-            ("top_k", config.top_k),
-        )
-        if value is not None
-    }
-
-    def drop(name: str, reason: str) -> None:
-        if params.pop(name, None) is not None:
-            logger.warning("%s is ignored: %s", name, reason)
-
-    model_lower = model.lower()
-    if not model_lower.startswith(_SAMPLING_MODEL_PREFIXES):
-        for name in list(params):
-            drop(name, f"{model!r} does not accept sampling parameters")
-        return params
-    thinking = config.extra_params.get("thinking")
-    if isinstance(thinking, dict) and thinking.get("type") in _THINKING_ON_TYPES:
-        drop("temperature", "it is incompatible with thinking")
-        drop("top_k", "it is incompatible with thinking")
-    if "temperature" in params and not model_lower.startswith(
-        _BOTH_SAMPLING_MODEL_PREFIXES
-    ):
-        drop("top_p", f"{model!r} rejects temperature and top_p together")
-    return params
-
-
-def _output_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    """Returns `schema` reduced to the JSON Schema subset structured outputs accept.
-
-    `anthropic.transform_schema` closes every object and moves unsupported
-    constraints (`minimum`, `maxLength`, ...) into descriptions. A schema it
-    cannot read (a node with no `type`, such as an `Any` field) is sent as
-    is, and the API names what it rejects.
-    """
-    try:
-        return transform_schema(schema)
-    except ValueError:
-        return schema
-
-
 def to_native_params(
     config: AnthropicGenerationConfig, *, has_tools: bool = False
 ) -> dict[str, Any]:
@@ -362,3 +293,72 @@ def from_native_response(response: Message, model: str) -> LLMResponse:
         finish_reason=to_finish_reason(response.stop_reason),
         response_id=response.id,
     )
+
+
+def _effort(config: AnthropicGenerationConfig) -> str | None:
+    """Returns the `output_config.effort` value: the provider field, else the generic level.
+
+    The provider field is sent unchecked. The generic level is clamped to the
+    levels the model accepts; a model without effort support gets none.
+    """
+    if config.effort is not None:
+        return config.effort
+    level = config.reasoning_effort
+    if level is None:
+        return None
+    model = config.model
+    if model.lower().startswith(_NO_EFFORT_MODEL_PREFIXES):
+        logger.warning("reasoning_effort is ignored: %r does not support effort", model)
+        return None
+    supported = levels_for_model(model, _EFFORT_LEVELS) or _DEFAULT_EFFORT_LEVELS
+    return nearest_level("anthropic", level, supported, model)
+
+
+def _sampling_params(config: AnthropicGenerationConfig) -> dict[str, Any]:
+    """Returns the sampling parameters the model accepts; each one dropped is logged.
+
+    Only the parameter names and the model id are logged, never the values.
+    """
+    model = config.model
+    params = {
+        name: value
+        for name, value in (
+            ("temperature", config.temperature),
+            ("top_p", config.top_p),
+            ("top_k", config.top_k),
+        )
+        if value is not None
+    }
+
+    def drop(name: str, reason: str) -> None:
+        if params.pop(name, None) is not None:
+            logger.warning("%s is ignored: %s", name, reason)
+
+    model_lower = model.lower()
+    if not model_lower.startswith(_SAMPLING_MODEL_PREFIXES):
+        for name in list(params):
+            drop(name, f"{model!r} does not accept sampling parameters")
+        return params
+    thinking = config.extra_params.get("thinking")
+    if isinstance(thinking, dict) and thinking.get("type") in _THINKING_ON_TYPES:
+        drop("temperature", "it is incompatible with thinking")
+        drop("top_k", "it is incompatible with thinking")
+    if "temperature" in params and not model_lower.startswith(
+        _BOTH_SAMPLING_MODEL_PREFIXES
+    ):
+        drop("top_p", f"{model!r} rejects temperature and top_p together")
+    return params
+
+
+def _output_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Returns `schema` reduced to the JSON Schema subset structured outputs accept.
+
+    `anthropic.transform_schema` closes every object and moves unsupported
+    constraints (`minimum`, `maxLength`, ...) into descriptions. A schema it
+    cannot read (a node with no `type`, such as an `Any` field) is sent as
+    is, and the API names what it rejects.
+    """
+    try:
+        return transform_schema(schema)
+    except ValueError:
+        return schema

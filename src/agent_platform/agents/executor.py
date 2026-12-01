@@ -37,18 +37,6 @@ EXIT_RECOVERY_EXHAUSTED = "recovery_exhausted"
 EXIT_MAX_ITERATIONS = "max_iterations"
 
 
-def _tool_call_error(result: _ThinkActResult) -> str | None:
-    _, tool_messages = result
-    bad = [tm for tm in tool_messages if is_tool_validation_error(tm)]
-    if not bad:
-        return None
-    return "; ".join(tm.result.content for tm in bad)
-
-
-def _call_signature(call: ToolCall) -> tuple[str, str]:
-    return call.name, json.dumps(call.arguments, sort_keys=True, default=str)
-
-
 class _PreviousAttempt:
     """The tool calls of the attempt before the corrective retry.
 
@@ -162,58 +150,6 @@ class _LoopTrace:
             return
         self._finished = True
         self._run.exit_reason = exit_reason
-
-
-@contextmanager
-def _tracking(tally: UsageTally | None) -> Iterator[None]:
-    if tally is None:
-        yield
-        return
-    with track_usage(tally):
-        yield
-
-
-@contextmanager
-def _keeping_limited_response(messages: list[Message]) -> Iterator[None]:
-    """Keep in `messages` the agent's own billed response that crossed a usage limit.
-
-    Only `turn_message` counts: a reply from another model call of the turn
-    (a guardrail's) is not the agent's. A final answer survives in the turn;
-    one that asked for tool calls is dropped by `ConversationAgent`, since a
-    provider rejects a call without a result.
-    """
-    try:
-        yield
-    except UsageLimitExceeded as exc:
-        if exc.turn_message is not None:
-            messages.append(exc.turn_message)
-        raise
-
-
-@contextmanager
-def _traced_loop(
-    agent_name: str, conversation_id: str | None, max_iterations: int
-) -> Iterator[_LoopTrace]:
-    with observe(
-        AgentRun(
-            agent_name=agent_name,
-            conversation_id=conversation_id,
-            max_iterations=max_iterations,
-        )
-    ) as run:
-        trace = _LoopTrace(run)
-        try:
-            yield trace
-        except AgentRecoveryExhausted:
-            # The agent's schema retry raised it inside an attempt: same exit
-            # reason as the tool-call retry the executor handles itself.
-            trace.finish(EXIT_RECOVERY_EXHAUSTED)
-            raise
-        except Exception as exc:
-            # An unexpected failure still ends the loop, and is worth counting
-            # as its own exit reason next to the deliberate ones.
-            trace.finish(type(exc).__qualname__)
-            raise
 
 
 class AgentExecutor:
@@ -461,3 +397,67 @@ class AgentExecutor:
                     return
 
             raise self._out_of_iterations(trace)
+
+
+def _tool_call_error(result: _ThinkActResult) -> str | None:
+    _, tool_messages = result
+    bad = [tm for tm in tool_messages if is_tool_validation_error(tm)]
+    if not bad:
+        return None
+    return "; ".join(tm.result.content for tm in bad)
+
+
+def _call_signature(call: ToolCall) -> tuple[str, str]:
+    return call.name, json.dumps(call.arguments, sort_keys=True, default=str)
+
+
+@contextmanager
+def _tracking(tally: UsageTally | None) -> Iterator[None]:
+    if tally is None:
+        yield
+        return
+    with track_usage(tally):
+        yield
+
+
+@contextmanager
+def _keeping_limited_response(messages: list[Message]) -> Iterator[None]:
+    """Keep in `messages` the agent's own billed response that crossed a usage limit.
+
+    Only `turn_message` counts: a reply from another model call of the turn
+    (a guardrail's) is not the agent's. A final answer survives in the turn;
+    one that asked for tool calls is dropped by `ConversationAgent`, since a
+    provider rejects a call without a result.
+    """
+    try:
+        yield
+    except UsageLimitExceeded as exc:
+        if exc.turn_message is not None:
+            messages.append(exc.turn_message)
+        raise
+
+
+@contextmanager
+def _traced_loop(
+    agent_name: str, conversation_id: str | None, max_iterations: int
+) -> Iterator[_LoopTrace]:
+    with observe(
+        AgentRun(
+            agent_name=agent_name,
+            conversation_id=conversation_id,
+            max_iterations=max_iterations,
+        )
+    ) as run:
+        trace = _LoopTrace(run)
+        try:
+            yield trace
+        except AgentRecoveryExhausted:
+            # The agent's schema retry raised it inside an attempt: same exit
+            # reason as the tool-call retry the executor handles itself.
+            trace.finish(EXIT_RECOVERY_EXHAUSTED)
+            raise
+        except Exception as exc:
+            # An unexpected failure still ends the loop, and is worth counting
+            # as its own exit reason next to the deliberate ones.
+            trace.finish(type(exc).__qualname__)
+            raise

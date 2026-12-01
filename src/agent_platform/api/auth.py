@@ -13,14 +13,6 @@ ANONYMOUS_KEY_ID = "anonymous"
 _BEARER = "bearer"
 
 
-def _unauthorized() -> HTTPException:
-    return HTTPException(
-        status_code=401,
-        detail="invalid or missing API key",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
-
-
 def build_api_key_auth(
     api_keys: Sequence[SecretStr], *, disabled: bool = False
 ) -> Callable[[str | None], str]:
@@ -59,6 +51,14 @@ def build_api_key_auth(
         return presented.hex()
 
     return authenticate
+
+
+def _unauthorized() -> HTTPException:
+    return HTTPException(
+        status_code=401,
+        detail="invalid or missing API key",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 __all__ = ["ANONYMOUS_KEY_ID", "build_api_key_auth"]

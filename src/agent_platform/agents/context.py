@@ -31,17 +31,6 @@ class TurnCountStrategy:
         return history[first_to_keep:]
 
 
-def _message_text(message: Message) -> str:
-    if isinstance(message, ContentMessage):
-        return message.text
-    return message.result.content
-
-
-def _turn_bounds(history: list[Message]) -> tuple[list[int], list[int]]:
-    user_indices = [i for i, m in enumerate(history) if isinstance(m, UserMessage)]
-    return user_indices, [*user_indices, len(history)]
-
-
 class TokenBudgetStrategy:
     """Drops the oldest whole turns until the remaining history fits `max_tokens`.
 
@@ -121,3 +110,14 @@ class SummarizingStrategy:
         if response.message is None:
             return "(summary unavailable)"
         return response.message.text
+
+
+def _message_text(message: Message) -> str:
+    if isinstance(message, ContentMessage):
+        return message.text
+    return message.result.content
+
+
+def _turn_bounds(history: list[Message]) -> tuple[list[int], list[int]]:
+    user_indices = [i for i, m in enumerate(history) if isinstance(m, UserMessage)]
+    return user_indices, [*user_indices, len(history)]

@@ -33,31 +33,6 @@ from agent_platform.core.observability import set_tracer
 logger = logging.getLogger(__name__)
 
 
-def _log_failure(exc: Exception, failure: ErrorResponse) -> None:
-    """Log a failed request once: a traceback for a server error, one line otherwise."""
-    if failure.status >= 500:
-        logger.error("Request failed: %s", failure.error, exc_info=exc)
-    else:
-        logger.warning("Request failed: %s", failure.error)
-
-
-def _error_response(exc: Exception) -> JSONResponse:
-    failure = describe_error(exc)
-    _log_failure(exc, failure)
-    headers: dict[str, str] = {}
-    if (
-        failure.status == 429
-        and isinstance(exc, PlatformError)
-        and exc.retry_after is not None
-    ):
-        headers["Retry-After"] = str(math.ceil(exc.retry_after))
-    return JSONResponse(
-        {"error": failure.error, "message": failure.message},
-        status_code=failure.status,
-        headers=headers,
-    )
-
-
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Builds the API.
 
@@ -216,6 +191,31 @@ def main() -> None:
 
     settings = get_settings()
     uvicorn.run(create_app(settings), host=settings.api_host, port=settings.api_port)
+
+
+def _log_failure(exc: Exception, failure: ErrorResponse) -> None:
+    """Log a failed request once: a traceback for a server error, one line otherwise."""
+    if failure.status >= 500:
+        logger.error("Request failed: %s", failure.error, exc_info=exc)
+    else:
+        logger.warning("Request failed: %s", failure.error)
+
+
+def _error_response(exc: Exception) -> JSONResponse:
+    failure = describe_error(exc)
+    _log_failure(exc, failure)
+    headers: dict[str, str] = {}
+    if (
+        failure.status == 429
+        and isinstance(exc, PlatformError)
+        and exc.retry_after is not None
+    ):
+        headers["Retry-After"] = str(math.ceil(exc.retry_after))
+    return JSONResponse(
+        {"error": failure.error, "message": failure.message},
+        status_code=failure.status,
+        headers=headers,
+    )
 
 
 if __name__ == "__main__":

@@ -31,15 +31,6 @@ from agent_platform.core.usage import (
 _logger = logging.getLogger(__name__)
 
 
-def _without_dangling_tool_call(messages: list[Message]) -> list[Message]:
-    """Return `messages` without a trailing assistant message that asks for
-    tool calls: being last, its calls have no results."""
-    if messages and isinstance(messages[-1], AssistantMessage):
-        if messages[-1].tool_calls:
-            return messages[:-1]
-    return messages
-
-
 class ConversationAgent(Agent):
     def __init__(
         self,
@@ -279,3 +270,12 @@ class ConversationAgent(Agent):
             if agent._usage_aggregator is not None:
                 agent._usage_aggregator.restore(agent._usage_key, saved.usage.tokens)
         return agent
+
+
+def _without_dangling_tool_call(messages: list[Message]) -> list[Message]:
+    """Return `messages` without a trailing assistant message that asks for
+    tool calls: being last, its calls have no results."""
+    if messages and isinstance(messages[-1], AssistantMessage):
+        if messages[-1].tool_calls:
+            return messages[:-1]
+    return messages

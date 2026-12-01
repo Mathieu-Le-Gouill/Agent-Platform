@@ -26,44 +26,6 @@ __all__ = [
 MAX_RETRY_AFTER_SECONDS = 30.0
 
 
-def _next_delay(
-    exc: Exception,
-    attempt: int,
-    max_attempts: int,
-    base_delay: float,
-    max_delay: float,
-) -> float | None:
-    """Return the seconds to wait before the next attempt, or `None` to give up.
-
-    An explicitly non-retryable `PlatformError` and the last attempt both give
-    up. The delay doubles per attempt up to `max_delay`, with up to 25 % jitter
-    so concurrent callers do not retry in lockstep. A `PlatformError` that
-    carries `retry_after` raises the delay to that value, capped at
-    `MAX_RETRY_AFTER_SECONDS`.
-    """
-    if isinstance(exc, PlatformError) and not exc.retryable:
-        return None
-    if attempt == max_attempts:
-        return None
-    delay = min(max_delay, base_delay * 2 ** (attempt - 1))
-    delay *= 1 + random.random() * 0.25
-    if isinstance(exc, PlatformError) and exc.retry_after is not None:
-        delay = max(delay, min(exc.retry_after, MAX_RETRY_AFTER_SECONDS))
-    return delay
-
-
-def _log_retry(
-    logger: logging.Logger, name: str, attempt: int, max_attempts: int, delay: float
-) -> None:
-    logger.warning(
-        "%s failed (attempt %d/%d), retrying in %.2fs",
-        name,
-        attempt,
-        max_attempts,
-        delay,
-    )
-
-
 async def retry_async(
     attempt_once: Callable[[], Coroutine[Any, Any, _T]],
     *,
@@ -206,3 +168,41 @@ async def retry_once_on_invalid(
     if error is not None:
         raise RecoveryExhausted(error, last_result=result)
     return result
+
+
+def _next_delay(
+    exc: Exception,
+    attempt: int,
+    max_attempts: int,
+    base_delay: float,
+    max_delay: float,
+) -> float | None:
+    """Return the seconds to wait before the next attempt, or `None` to give up.
+
+    An explicitly non-retryable `PlatformError` and the last attempt both give
+    up. The delay doubles per attempt up to `max_delay`, with up to 25 % jitter
+    so concurrent callers do not retry in lockstep. A `PlatformError` that
+    carries `retry_after` raises the delay to that value, capped at
+    `MAX_RETRY_AFTER_SECONDS`.
+    """
+    if isinstance(exc, PlatformError) and not exc.retryable:
+        return None
+    if attempt == max_attempts:
+        return None
+    delay = min(max_delay, base_delay * 2 ** (attempt - 1))
+    delay *= 1 + random.random() * 0.25
+    if isinstance(exc, PlatformError) and exc.retry_after is not None:
+        delay = max(delay, min(exc.retry_after, MAX_RETRY_AFTER_SECONDS))
+    return delay
+
+
+def _log_retry(
+    logger: logging.Logger, name: str, attempt: int, max_attempts: int, delay: float
+) -> None:
+    logger.warning(
+        "%s failed (attempt %d/%d), retrying in %.2fs",
+        name,
+        attempt,
+        max_attempts,
+        delay,
+    )
