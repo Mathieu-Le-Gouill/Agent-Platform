@@ -31,7 +31,8 @@ def observe(observation: ObservationT) -> Iterator[ObservationT]:
     """
     start = flatten(observation)
     raised = False
-    token = _open.set((*_open.get(()), observation))
+    enclosing = _open.get(())
+    _open.set((*enclosing, observation))
     try:
         with get_tracer().start_span(observation.operation_name, start) as span:
             try:
@@ -48,7 +49,9 @@ def observe(observation: ObservationT) -> Iterator[ObservationT]:
                 if not raised and observation.error is not None:
                     span.record_error(observation.error, record_exception=False)
     finally:
-        _open.reset(token)
+        # Not `reset(token)`: the event loop's finalizer closes an abandoned
+        # async generator in a context of its own, where the token is invalid.
+        _open.set(enclosing)
 
 
 def emit(observation: Observation) -> None:
