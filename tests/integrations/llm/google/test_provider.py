@@ -1,3 +1,5 @@
+import asyncio
+import gc
 import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -541,6 +543,44 @@ class TestGoogleLLMStream:
             chunks = provider.stream(Prompt(messages=[UserMessage(content="Hi")]))
             assert (await anext(chunks)).delta == "Hello"
             await chunks.aclose()
+
+        assert budget.usage == Usage(
+            tokens=TokenUsage(input_tokens=50, output_tokens=1), requests=1
+        )
+
+    async def test_a_stream_left_by_break_records_the_usage_when_finalized(
+        self, mocker
+    ):
+        mock_client_cls = mocker.patch(
+            "agent_platform.integrations.llm.google.provider.genai.Client"
+        )
+
+        async def _gen():
+            yield _response(
+                [_part(text="Hello")],
+                prompt_tokens=50,
+                candidates_tokens=1,
+                finish_reason=None,
+            )
+            yield _response(
+                [_part(text=" World")], prompt_tokens=50, candidates_tokens=9
+            )
+
+        mock_client_cls.return_value.aio.models.generate_content_stream = AsyncMock(
+            return_value=_gen()
+        )
+        provider = GoogleLLM(_creds(), model="gemini-2.5-flash")
+
+        with usage_budget() as budget:
+            async for _ in provider.stream(
+                Prompt(messages=[UserMessage(content="Hi")])
+            ):
+                break
+        # Nobody calls `aclose()`: the event loop's finalizer closes the
+        # abandoned generator in a task of its own, after the budget exited.
+        gc.collect()
+        for _ in range(5):
+            await asyncio.sleep(0)
 
         assert budget.usage == Usage(
             tokens=TokenUsage(input_tokens=50, output_tokens=1), requests=1
