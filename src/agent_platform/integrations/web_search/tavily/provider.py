@@ -86,14 +86,14 @@ class TavilyWebSearch(BaseWebSearchProvider[TavilyWebSearchConfig]):
         retrieved_at = self._clock.now()
         return [
             WebSearchResult(
-                url=hit.get("url", ""),
-                title=hit.get("title", ""),
-                snippet=hit.get("content", ""),
+                url=hit["url"],
+                title=hit["title"],
+                snippet=hit["content"],
                 published_at=_parse_published(hit.get("published_date")),
                 retrieved_at=retrieved_at,
                 provider="tavily",
             )
-            for hit in body.get("results", [])
+            for hit in body["results"]
         ]
 
 
@@ -131,13 +131,13 @@ def _parse_published(value: Any) -> datetime | None:
             parsed = datetime.fromisoformat(text)
         else:
             parsed = parsedate_to_datetime(text)
-    except (TypeError, ValueError):
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        if parsed.timetz().replace(tzinfo=None) == time.min:
+            parsed = datetime.combine(parsed.date(), time.max, tzinfo=parsed.tzinfo)
+        return parsed.astimezone(UTC)
+    except (TypeError, ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    if parsed.timetz().replace(tzinfo=None) == time.min:
-        parsed = datetime.combine(parsed.date(), time.max, tzinfo=parsed.tzinfo)
-    return parsed.astimezone(UTC)
 
 
 # Calendar dates only: `fromisoformat` also accepts ISO week dates ("2024-W10"),

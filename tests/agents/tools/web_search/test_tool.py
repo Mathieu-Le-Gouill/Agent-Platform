@@ -1,5 +1,4 @@
 from datetime import UTC, datetime
-from typing import Any
 
 import pytest
 from pydantic import ValidationError
@@ -7,43 +6,10 @@ from pydantic import ValidationError
 from agent_platform.agents.tools import ToolError
 from agent_platform.agents.tools.web_search.tool import WebSearchInput, WebSearchTool
 from agent_platform.core.errors import ConfigError, ProviderError
-from agent_platform.core.interfaces.web_search.base import BaseWebSearchProvider
 from agent_platform.core.interfaces.web_search.config import WebSearchConfig
-from agent_platform.core.schemas import WebSearchQuery, WebSearchResult
-
-_RETRIEVED = datetime(2025, 1, 1, tzinfo=UTC)
-
-
-def _result(**overrides: Any) -> WebSearchResult:
-    fields: dict[str, Any] = {
-        "url": "https://a.test/post",
-        "title": "A post",
-        "snippet": "A snippet",
-        "published_at": datetime(2024, 5, 1, 10, tzinfo=UTC),
-        "retrieved_at": _RETRIEVED,
-        "provider": "fake",
-    }
-    return WebSearchResult(**{**fields, **overrides})
-
-
-class _FakeProvider(BaseWebSearchProvider[WebSearchConfig]):
-    def __init__(
-        self,
-        results: list[WebSearchResult] | None = None,
-        error: Exception | None = None,
-    ) -> None:
-        self._results = results or []
-        self._error = error
-        self.calls: list[tuple[WebSearchQuery, WebSearchConfig | None]] = []
-
-    def _search(self, query, config=None):
-        raise NotImplementedError
-
-    async def _asearch(self, query, config=None):
-        self.calls.append((query, config))
-        if self._error is not None:
-            raise self._error
-        return list(self._results)
+from agent_platform.core.schemas import WebSearchQuery
+from tests.helpers.web_search import FakeWebSearchProvider as _FakeProvider
+from tests.helpers.web_search import make_web_result as _result
 
 
 class TestInputSchema:

@@ -5,34 +5,16 @@ import pytest
 from agent_platform.core.interfaces.web_search.base import BaseWebSearchProvider
 from agent_platform.core.interfaces.web_search.config import WebSearchConfig
 from agent_platform.core.schemas import WebSearchQuery, WebSearchResult
+from tests.helpers.web_search import FakeWebSearchProvider as _FakeProvider
+from tests.helpers.web_search import make_web_result
 
 _BOUND = datetime(2024, 6, 1, tzinfo=UTC)
-_RETRIEVED = datetime(2025, 1, 1, tzinfo=UTC)
 
 
 def _result(name: str, published_at: datetime | None) -> WebSearchResult:
-    return WebSearchResult(
-        url=f"https://{name}.test",
-        title=name,
-        snippet=name,
-        published_at=published_at,
-        retrieved_at=_RETRIEVED,
-        provider="fake",
+    return make_web_result(
+        url=f"https://{name}.test", title=name, snippet=name, published_at=published_at
     )
-
-
-class _FakeProvider(BaseWebSearchProvider[WebSearchConfig]):
-    def __init__(self, results: list[WebSearchResult]) -> None:
-        self._results = results
-        self.seen: list[tuple[WebSearchQuery, WebSearchConfig | None]] = []
-
-    def _search(self, query, config=None):
-        self.seen.append((query, config))
-        return list(self._results)
-
-    async def _asearch(self, query, config=None):
-        self.seen.append((query, config))
-        return list(self._results)
 
 
 _RESULTS = [
@@ -91,7 +73,7 @@ class TestDelegation:
         query = WebSearchQuery(query="q")
         config = WebSearchConfig(timeout=3.0)
         provider.search(query, config)
-        assert provider.seen == [(query, config)]
+        assert provider.calls == [(query, config)]
 
     def test_cannot_instantiate_without_the_hooks(self):
         class Incomplete(BaseWebSearchProvider[WebSearchConfig]):

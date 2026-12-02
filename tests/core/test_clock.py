@@ -1,6 +1,6 @@
 from datetime import UTC, datetime, timedelta
 
-from agent_platform.core.clock import Clock, SystemClock
+from agent_platform.core.clock import SystemClock
 
 
 class TestSystemClock:
@@ -16,8 +16,3 @@ class TestSystemClock:
         after = datetime.now(UTC)
 
         assert before <= now <= after
-
-    def test_satisfies_clock_protocol(self):
-        clock: Clock = SystemClock()
-
-        assert isinstance(clock.now(), datetime)

@@ -83,11 +83,7 @@ def _render(results: list[WebSearchResult]) -> str:
 def _render_result(number: int, result: WebSearchResult) -> str:
     published = result.published_at.isoformat() if result.published_at else "unknown"
     return (
-        f'<result index="{number}" url="{_escape(result.url)}" '
-        f'title="{_escape(result.title)}" published_at="{published}">'
-        f"{_escape(result.snippet)}</result>"
+        f'<result index="{number}" url="{html.escape(result.url)}" '
+        f'title="{html.escape(result.title)}" published_at="{published}">'
+        f"{html.escape(result.snippet)}</result>"
     )
-
-
-def _escape(text: str) -> str:
-    return html.escape(text, quote=True)

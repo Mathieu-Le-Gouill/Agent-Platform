@@ -15,19 +15,11 @@ from agent_platform.integrations.web_search.tavily.provider import (
     TavilyWebSearch,
     _parse_published,
 )
+from tests.helpers.web_search import FIXED_NOW as _NOW
+from tests.helpers.web_search import FixedClock
 
 _KEY = "tvly-secret-key"
-_NOW = datetime(2025, 3, 4, 5, 6, 7, tzinfo=UTC)
 _PROVIDER_MODULE = "agent_platform.integrations.web_search.tavily.provider"
-
-
-class _FixedClock:
-    def __init__(self) -> None:
-        self.reads = 0
-
-    def now(self) -> datetime:
-        self.reads += 1
-        return _NOW
 
 
 class _Recorder:
@@ -62,8 +54,8 @@ def _hit(**overrides) -> dict:
 
 
 @pytest.fixture
-def clock() -> _FixedClock:
-    return _FixedClock()
+def clock() -> FixedClock:
+    return FixedClock()
 
 
 @pytest.fixture
@@ -137,6 +129,22 @@ class TestRequest:
         await provider.asearch(WebSearchQuery(query="q"))
         assert str(recorder.requests[0].url) == "https://proxy.test/search"
 
+    async def test_config_timeout_is_forwarded_to_the_http_client(self, make_provider):
+        provider = make_provider(_Recorder(_ok()))
+        await provider.asearch(
+            WebSearchQuery(query="q"), TavilyWebSearchConfig(timeout=7.5)
+        )
+        assert httpx.AsyncClient.call_args.kwargs["timeout"] == 7.5
+
+    async def test_client_options_timeout_is_forwarded_to_the_http_client(
+        self, make_provider
+    ):
+        provider = make_provider(
+            _Recorder(_ok()), client_options=ClientOptions(timeout=4.0)
+        )
+        await provider.asearch(WebSearchQuery(query="q"))
+        assert httpx.AsyncClient.call_args.kwargs["timeout"] == 4.0
+
     def test_sync_path_sends_the_same_request(self, make_provider):
         recorder = _Recorder(_ok())
         make_provider(recorder).search(WebSearchQuery(query="q"))
@@ -183,6 +191,37 @@ class TestResponseMapping:
         )
         assert [r.title for r in results] == ["old"]
 
+    async def test_an_out_of_range_date_is_kept_undated_without_a_bound(
+        self, make_provider
+    ):
+        recorder = _Recorder(_ok(_hit(published_date="9999-12-31T23:00:00-05:00")))
+        (result,) = await make_provider(recorder).asearch(WebSearchQuery(query="q"))
+        assert result.published_at is None
+
+    async def test_an_out_of_range_date_is_dropped_when_bounded(self, make_provider):
+        recorder = _Recorder(_ok(_hit(published_date="0001-01-01T01:00:00+05:00")))
+        results = await make_provider(recorder).asearch(
+            WebSearchQuery(query="q", published_before=datetime(2024, 6, 1, tzinfo=UTC))
+        )
+        assert results == []
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            httpx.Response(200, json={}),
+            httpx.Response(200, json={"results": [{"title": "t", "content": "c"}]}),
+        ],
+        ids=["no-results-key", "hit-without-url"],
+    )
+    async def test_a_malformed_body_is_a_non_retryable_provider_error(
+        self, make_provider, no_retry_sleep, response
+    ):
+        recorder = _Recorder(response)
+        with pytest.raises(ProviderError) as caught:
+            await make_provider(recorder).asearch(WebSearchQuery(query="q"))
+        assert caught.value.retryable is False
+        assert len(recorder.requests) == 1
+
 
 class TestParsePublished:
     @pytest.mark.parametrize(
@@ -226,6 +265,8 @@ class TestParsePublished:
             "2024-W10",
             "2024-W10-1",
             "2024-13-45",
+            "9999-12-31T23:00:00-05:00",
+            "0001-01-01T01:00:00+05:00",
         ],
     )
     def test_unparseable_or_absent_is_none(self, value):

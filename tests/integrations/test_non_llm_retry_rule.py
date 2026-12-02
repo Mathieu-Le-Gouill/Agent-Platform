@@ -11,7 +11,6 @@ one of the SDKs it needs is missing.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -50,6 +49,7 @@ from tests.helpers.retry_rule import (
     retry_rule_tests,
     skip_unless_installed,
 )
+from tests.helpers.web_search import FixedClock
 
 _EMBEDDING = "Embedding generation failed"
 _MODERATION = "Moderation request failed"
@@ -305,14 +305,9 @@ async def _search_tavily(_: Path) -> object:
     )
 
     provider = TavilyWebSearch(
-        TavilyCredentials(api_key=SecretStr("t-key")), clock=_FixedClock()
+        TavilyCredentials(api_key=SecretStr("t-key")), clock=FixedClock()
     )
     return await provider.asearch(WebSearchQuery(query="q"))
-
-
-class _FixedClock:
-    def now(self) -> datetime:
-        return datetime(2025, 1, 1, tzinfo=UTC)
 
 
 async def _ocr_textract(path: Path) -> object:
