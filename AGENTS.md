@@ -143,6 +143,13 @@ a version change is deliberate: `uv lock --upgrade-package <name>` (or
   types, schemas, provider interfaces), run the **full** `pytest` suite
   before pushing, not just the tests for the file you touched, breaking
   changes usually surface in a caller's test, not the callee's.
+- **Agents run the full suite themselves**, with the first command above and
+  no `--ignore`: it runs inside the Claude Code sandbox, which exempts
+  `anthropic/lib/credentials/` (SDK code) from its `**/credentials/**` mask.
+- **Branches and releases**: features reach `dev` through GitHub PRs, so
+  `origin/dev` can hold work your local `dev` lacks. Before a merge, release
+  or tag, `git fetch` and compare each branch with its remote. The version
+  lives in `pyproject.toml`; bump it with `uv lock` so `uv.lock` follows.
 
 ## 4. Error handling conventions
 
