@@ -91,6 +91,14 @@ from `integrations/persistence`: it stores the checkpoint through
 `core/codec.py` (`WorkflowCheckpoint.FORMAT_VERSION`), so the state must be
 JSON-serializable through pydantic.
 
+Treat a checkpoint as a rebuildable cache, never as the state of record.
+It exists so an interrupted run can continue, and deleting it costs at most
+a re-run from the entry point. Anything that must outlive the run (decisions,
+predictions, the provenance of an LLM call) belongs in the application's own
+store, written by a node or after `arun()` returns. A checkpoint the codec
+can no longer read (`UnsupportedFormatVersionError`, `RecordFormatError`) is
+dropped and the run restarted, not repaired by hand.
+
 ## What's Left to Build
 
 - No graph-level parallel edges: the engine walks one node at a time.
