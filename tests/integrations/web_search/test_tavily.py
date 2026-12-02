@@ -246,6 +246,8 @@ class TestParsePublished:
             "2024-05-01T00:00:00Z",
             "2024-05-01T00:00:00",
             "Wed, 01 May 2024 00:00:00 GMT",
+            "2024-05-01T00:00:00+02:00",
+            "2024-05-01T00:00:00-05:00",
         ],
     )
     def test_a_midnight_timestamp_is_read_as_its_whole_day(self, value):

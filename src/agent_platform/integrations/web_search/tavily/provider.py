@@ -134,7 +134,7 @@ def _parse_published(value: Any) -> datetime | None:
         if parsed.tzinfo is None:
             parsed = parsed.replace(tzinfo=UTC)
         if parsed.timetz().replace(tzinfo=None) == time.min:
-            parsed = datetime.combine(parsed.date(), time.max, tzinfo=parsed.tzinfo)
+            return datetime.combine(parsed.date(), time.max, tzinfo=UTC)
         return parsed.astimezone(UTC)
     except (TypeError, ValueError, OverflowError):
         return None

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import unicodedata
 from datetime import datetime
 from typing import Any
 
@@ -83,7 +84,15 @@ def _render(results: list[WebSearchResult]) -> str:
 def _render_result(number: int, result: WebSearchResult) -> str:
     published = result.published_at.isoformat() if result.published_at else "unknown"
     return (
-        f'<result index="{number}" url="{html.escape(result.url)}" '
-        f'title="{html.escape(result.title)}" published_at="{published}">'
-        f"{html.escape(result.snippet)}</result>"
+        f'<result index="{number}" url="{_sanitize(result.url)}" '
+        f'title="{_sanitize(result.title)}" published_at="{published}">'
+        f"{_sanitize(result.snippet)}</result>"
     )
+
+
+def _sanitize(text: str) -> str:
+    """Drop invisible format characters (Unicode category Cf: tag characters,
+    bidi and zero-width controls), which can carry instructions a model reads
+    but a trace viewer hides, then escape the markup."""
+    visible = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    return html.escape(visible)
