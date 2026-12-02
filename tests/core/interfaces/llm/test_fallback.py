@@ -23,7 +23,7 @@ from tests.helpers import (
     make_fake_stream,
     make_text_stream_chunks,
 )
-from tests.helpers.usage import ScriptedLLM, usage_response
+from tests.helpers.llm import FakeLLMProvider, usage_response
 
 
 def _mock_provider() -> MagicMock:
@@ -56,8 +56,8 @@ def caller_error(request) -> PlatformError:
 
 class TestUsageThroughTheChain:
     async def test_only_the_entry_that_answered_is_counted_once(self, prompt):
-        primary = ScriptedLLM([ConnectionError("down")])
-        secondary = ScriptedLLM([usage_response("from secondary")])
+        primary = FakeLLMProvider([ConnectionError("down")])
+        secondary = FakeLLMProvider([usage_response("from secondary")])
         chain = FallbackLLMProvider(
             [
                 FallbackEntry(provider=primary, model="model-a"),

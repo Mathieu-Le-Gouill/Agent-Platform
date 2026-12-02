@@ -9,9 +9,9 @@ from tests.helpers import make_fake_llm_response
 
 class TestAgentNode:
     @pytest.mark.asyncio
-    async def test_runs_agent_and_appends_turn(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hello there")
-        agent = Agent(name="assistant", llm=mock_llm)
+    async def test_runs_agent_and_appends_turn(self, fake_llm):
+        fake_llm.script(make_fake_llm_response(content="Hello there"))
+        agent = Agent(name="assistant", llm=fake_llm)
         node = agent_node(agent)
 
         state = MessagesState(messages=[UserMessage(content="hi")])
@@ -23,9 +23,9 @@ class TestAgentNode:
         assert len(state.messages) == 1
 
     @pytest.mark.asyncio
-    async def test_max_iterations_is_configurable(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="ok")
-        agent = Agent(name="assistant", llm=mock_llm)
+    async def test_max_iterations_is_configurable(self, fake_llm):
+        fake_llm.script(make_fake_llm_response(content="ok"))
+        agent = Agent(name="assistant", llm=fake_llm)
         node = agent_node(agent, max_iterations=1)
 
         state = MessagesState(messages=[UserMessage(content="hi")])

@@ -1,3 +1,5 @@
+from unittest.mock import AsyncMock
+
 import pytest
 from pydantic import BaseModel
 
@@ -11,7 +13,8 @@ from agent_platform.agents.executor import AgentExecutor
 from agent_platform.agents.tools.base import Tool
 from agent_platform.agents.tools.registry import ToolRegistry
 from agent_platform.core.cost import ModelPricing, StaticPricingTable
-from agent_platform.core.errors import ConfigError
+from agent_platform.core.errors import ConfigError, ProviderError
+from agent_platform.core.interfaces.llm.base import BaseLLMProvider
 from agent_platform.core.interfaces.llm.structured import StructuredOutputError
 from agent_platform.core.schemas.message import Prompt, UserMessage
 from agent_platform.core.schemas.token import TokenUsage
@@ -21,11 +24,7 @@ from agent_platform.core.usage import (
     UsageLimits,
     usage_budget,
 )
-from tests.helpers import (
-    make_fake_llm_response,
-    make_fake_stream,
-    make_text_stream_chunks,
-)
+from tests.helpers import make_fake_llm_response, make_text_stream_chunks
 from tests.helpers.agents import (
     BlockingOutputGuardrail,
     RewritingGuardrail,
@@ -33,7 +32,7 @@ from tests.helpers.agents import (
     WeatherTool,
     invoke_agent_span,
 )
-from tests.helpers.usage import ScriptedLLM, usage_response
+from tests.helpers.llm import FakeLLMProvider, usage_response
 
 
 class _StructuredFailureGuardrail:
@@ -61,10 +60,10 @@ def _weather_registry() -> ToolRegistry:
 
 class TestExecutorNestedStructuredFailure:
     @pytest.mark.asyncio
-    async def test_run_propagates_it(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hello")
+    async def test_run_propagates_it(self, fake_llm):
+        fake_llm.script(make_fake_llm_response(content="Hello"))
         guardrail = _StructuredFailureGuardrail()
-        ex = AgentExecutor(Agent(name="test", llm=mock_llm, guardrails=[guardrail]))
+        ex = AgentExecutor(Agent(name="test", llm=fake_llm, guardrails=[guardrail]))
 
         with pytest.raises(StructuredOutputError) as raised:
             await ex.run("Hi")
@@ -72,12 +71,10 @@ class TestExecutorNestedStructuredFailure:
         assert raised.value is guardrail.error
 
     @pytest.mark.asyncio
-    async def test_run_streaming_propagates_it(self, mock_llm):
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(
-            make_text_stream_chunks(["Hello"])
-        )
+    async def test_run_streaming_propagates_it(self, fake_llm):
+        fake_llm.script_stream(make_text_stream_chunks(["Hello"]))
         guardrail = _StructuredFailureGuardrail()
-        ex = AgentExecutor(Agent(name="test", llm=mock_llm, guardrails=[guardrail]))
+        ex = AgentExecutor(Agent(name="test", llm=fake_llm, guardrails=[guardrail]))
 
         with pytest.raises(StructuredOutputError) as raised:
             async for _ in ex.run_streaming("Hi"):
@@ -87,46 +84,65 @@ class TestExecutorNestedStructuredFailure:
 
 
 class TestExecutorConstruction:
-    def test_default_max_iterations(self, mock_llm):
-        agent = Agent(name="test", llm=mock_llm)
+    def test_default_max_iterations(self, fake_llm):
+        agent = Agent(name="test", llm=fake_llm)
         ex = AgentExecutor(agent)
         assert ex.max_iterations == 10
 
-    def test_custom_max_iterations(self, mock_llm):
-        agent = Agent(name="test", llm=mock_llm)
+    def test_custom_max_iterations(self, fake_llm):
+        agent = Agent(name="test", llm=fake_llm)
         ex = AgentExecutor(agent, max_iterations=5)
         assert ex.max_iterations == 5
 
-    def test_invalid_max_iterations_raises(self, mock_llm):
-        agent = Agent(name="test", llm=mock_llm)
+    def test_invalid_max_iterations_raises(self, fake_llm):
+        agent = Agent(name="test", llm=fake_llm)
         with pytest.raises(ValueError, match="max_iterations"):
             AgentExecutor(agent, max_iterations=0)
 
-    def test_agent_property(self, mock_llm):
-        agent = Agent(name="test", llm=mock_llm)
+    def test_agent_property(self, fake_llm):
+        agent = Agent(name="test", llm=fake_llm)
         ex = AgentExecutor(agent)
         assert ex.agent is agent
 
 
 class TestExecutorRun:
     @pytest.mark.asyncio
-    async def test_simple_response(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hello world")
-        agent = Agent(name="test", llm=mock_llm)
+    async def test_simple_response(self, fake_llm):
+        fake_llm.script(make_fake_llm_response(content="Hello world"))
+        agent = Agent(name="test", llm=fake_llm)
         ex = AgentExecutor(agent)
         result = await ex.run("Hi")
         assert result == "Hello world"
-        assert mock_llm.agenerate.await_count == 1
+        assert len(fake_llm.calls) == 1
 
     @pytest.mark.asyncio
-    async def test_single_tool_round(self, mock_llm):
-        call_count = 0
+    async def test_single_tool_round(self, fake_llm):
+        fake_llm.script(
+            make_fake_llm_response(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "c1",
+                        "name": "get_weather",
+                        "args": {"location": "Paris"},
+                    },
+                ],
+            ),
+            make_fake_llm_response(content="It's 22°C and sunny in Paris!"),
+        )
+        agent = Agent(
+            name="weather-agent", llm=fake_llm, tool_registry=_weather_registry()
+        )
+        ex = AgentExecutor(agent)
+        result = await ex.run("What's the weather in Paris?")
+        assert "22°C" in result
+        assert len(fake_llm.calls) == 2
 
-        async def generate_side_effect(**kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return make_fake_llm_response(
+    @pytest.mark.asyncio
+    async def test_max_iterations_reached(self, fake_llm):
+        fake_llm.script(
+            *[
+                make_fake_llm_response(
                     content="",
                     tool_calls=[
                         {
@@ -136,26 +152,10 @@ class TestExecutorRun:
                         },
                     ],
                 )
-            return make_fake_llm_response(content="It's 22°C and sunny in Paris!")
-
-        mock_llm.agenerate.side_effect = generate_side_effect
-        agent = Agent(
-            name="weather-agent", llm=mock_llm, tool_registry=_weather_registry()
+            ]
+            * 3
         )
-        ex = AgentExecutor(agent)
-        result = await ex.run("What's the weather in Paris?")
-        assert "22°C" in result
-        assert mock_llm.agenerate.await_count == 2
-
-    @pytest.mark.asyncio
-    async def test_max_iterations_reached(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(
-            content="",
-            tool_calls=[
-                {"id": "c1", "name": "get_weather", "args": {"location": "Paris"}},
-            ],
-        )
-        agent = Agent(name="loopy", llm=mock_llm, tool_registry=_weather_registry())
+        agent = Agent(name="loopy", llm=fake_llm, tool_registry=_weather_registry())
         ex = AgentExecutor(agent, max_iterations=3)
 
         with pytest.raises(
@@ -164,12 +164,13 @@ class TestExecutorRun:
             await ex.run("Weather?")
 
         assert caught.value.code == "agent_max_iterations"
-        assert mock_llm.agenerate.await_count == 3
+        assert len(fake_llm.calls) == 3
 
     @pytest.mark.asyncio
-    async def test_think_error_propagates(self, mock_llm):
-        mock_llm.agenerate.side_effect = RuntimeError("crash")
-        agent = Agent(name="test", llm=mock_llm)
+    async def test_think_error_propagates(self):
+        llm = AsyncMock(spec=BaseLLMProvider)
+        llm.agenerate.side_effect = RuntimeError("crash")
+        agent = Agent(name="test", llm=llm)
         ex = AgentExecutor(agent)
 
         with pytest.raises(AgentThinkError) as caught:
@@ -177,41 +178,35 @@ class TestExecutorRun:
         assert caught.value.code == "llm_error"
 
     @pytest.mark.asyncio
-    async def test_multiple_tool_calls_in_one_round(self, mock_llm):
-        call_count = 0
-
-        async def generate_side_effect(**kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return make_fake_llm_response(
-                    content="",
-                    tool_calls=[
-                        {
-                            "id": "c1",
-                            "name": "get_weather",
-                            "args": {"location": "Paris"},
-                        },
-                        {
-                            "id": "c2",
-                            "name": "get_weather",
-                            "args": {"location": "London"},
-                        },
-                    ],
-                )
-            return make_fake_llm_response(content="Here are both forecasts.")
-
-        mock_llm.agenerate.side_effect = generate_side_effect
-        agent = Agent(name="multi", llm=mock_llm, tool_registry=_weather_registry())
+    async def test_multiple_tool_calls_in_one_round(self, fake_llm):
+        fake_llm.script(
+            make_fake_llm_response(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "c1",
+                        "name": "get_weather",
+                        "args": {"location": "Paris"},
+                    },
+                    {
+                        "id": "c2",
+                        "name": "get_weather",
+                        "args": {"location": "London"},
+                    },
+                ],
+            ),
+            make_fake_llm_response(content="Here are both forecasts."),
+        )
+        agent = Agent(name="multi", llm=fake_llm, tool_registry=_weather_registry())
         ex = AgentExecutor(agent)
         result = await ex.run("Weather in two cities?")
         assert "Here are both forecasts" in result
-        assert mock_llm.agenerate.await_count == 2
+        assert len(fake_llm.calls) == 2
 
     @pytest.mark.asyncio
-    async def test_empty_content_result(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="")
-        agent = Agent(name="empty", llm=mock_llm)
+    async def test_empty_content_result(self, fake_llm):
+        fake_llm.script(make_fake_llm_response(content=""))
+        agent = Agent(name="empty", llm=fake_llm)
         ex = AgentExecutor(agent)
         result = await ex.run("Say nothing")
         assert result == ""
@@ -219,11 +214,9 @@ class TestExecutorRun:
 
 class TestExecutorRunWithMessages:
     @pytest.mark.asyncio
-    async def test_returns_accumulated_messages(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(
-            content="Prebuilt answer"
-        )
-        agent = Agent(name="test", llm=mock_llm)
+    async def test_returns_accumulated_messages(self, fake_llm):
+        fake_llm.script(make_fake_llm_response(content="Prebuilt answer"))
+        agent = Agent(name="test", llm=fake_llm)
         ex = AgentExecutor(agent)
         messages = [UserMessage(content="Prebuilt")]
         result, accumulated = await ex.run_with_messages(messages)
@@ -234,53 +227,51 @@ class TestExecutorRunWithMessages:
 
 class TestExecutorTracing:
     @pytest.mark.asyncio
-    async def test_run_sets_conversation_id_when_given(self, mock_llm, recorded_spans):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi")
-        agent = Agent(name="test", llm=mock_llm)
+    async def test_run_sets_conversation_id_when_given(self, fake_llm, recorded_spans):
+        fake_llm.script(make_fake_llm_response(content="Hi"))
+        agent = Agent(name="test", llm=fake_llm)
         ex = AgentExecutor(agent)
 
         await ex.run("Hi", conversation_id="conv-123")
 
-        (span,) = recorded_spans.get_finished_spans()
+        span = invoke_agent_span(recorded_spans)
         assert span.attributes["conversation.id"] == "conv-123"
 
     @pytest.mark.asyncio
     async def test_run_omits_conversation_id_when_not_given(
-        self, mock_llm, recorded_spans
+        self, fake_llm, recorded_spans
     ):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi")
-        agent = Agent(name="test", llm=mock_llm)
+        fake_llm.script(make_fake_llm_response(content="Hi"))
+        agent = Agent(name="test", llm=fake_llm)
         ex = AgentExecutor(agent)
 
         await ex.run("Hi")
 
-        (span,) = recorded_spans.get_finished_spans()
+        span = invoke_agent_span(recorded_spans)
         assert "conversation.id" not in span.attributes
 
     @pytest.mark.asyncio
     async def test_run_streaming_sets_conversation_id_when_given(
-        self, mock_llm, recorded_spans
+        self, fake_llm, recorded_spans
     ):
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(
-            make_text_stream_chunks(["Hi"])
-        )
-        agent = Agent(name="test", llm=mock_llm)
+        fake_llm.script_stream(make_text_stream_chunks(["Hi"]))
+        agent = Agent(name="test", llm=fake_llm)
         ex = AgentExecutor(agent)
 
         async for _ in ex.run_streaming("Hi", conversation_id="conv-456"):
             pass
 
-        (span,) = recorded_spans.get_finished_spans()
+        span = invoke_agent_span(recorded_spans)
         assert span.attributes["conversation.id"] == "conv-456"
 
 
 class TestExecutorLoopObservability:
     @pytest.mark.asyncio
     async def test_a_direct_answer_exits_after_one_iteration(
-        self, mock_llm, recorded_spans
+        self, fake_llm, recorded_spans
     ):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi")
-        ex = AgentExecutor(Agent(name="test", llm=mock_llm), max_iterations=4)
+        fake_llm.script(make_fake_llm_response(content="Hi"))
+        ex = AgentExecutor(Agent(name="test", llm=fake_llm), max_iterations=4)
 
         await ex.run("Hi")
 
@@ -294,23 +285,17 @@ class TestExecutorLoopObservability:
 
     @pytest.mark.asyncio
     async def test_counts_the_tool_calls_a_turn_asked_for_and_ran(
-        self, mock_llm, recorded_spans
+        self, fake_llm, recorded_spans
     ):
-        call_count = 0
-
-        async def gen(**kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return make_fake_llm_response(
-                    content="",
-                    tool_calls=[{"id": "c1", "name": "get_weather", "args": {}}],
-                )
-            return make_fake_llm_response(content="Sunny")
-
-        mock_llm.agenerate.side_effect = gen
+        fake_llm.script(
+            make_fake_llm_response(
+                content="",
+                tool_calls=[{"id": "c1", "name": "get_weather", "args": {}}],
+            ),
+            make_fake_llm_response(content="Sunny"),
+        )
         ex = AgentExecutor(
-            Agent(name="test", llm=mock_llm, tool_registry=_weather_registry())
+            Agent(name="test", llm=fake_llm, tool_registry=_weather_registry())
         )
 
         await ex.run("Weather?")
@@ -322,13 +307,19 @@ class TestExecutorLoopObservability:
 
     @pytest.mark.asyncio
     async def test_running_out_of_iterations_is_recorded(
-        self, mock_llm, recorded_spans
+        self, fake_llm, recorded_spans
     ):
-        mock_llm.agenerate.return_value = make_fake_llm_response(
-            content="", tool_calls=[{"id": "c1", "name": "get_weather", "args": {}}]
+        fake_llm.script(
+            *[
+                make_fake_llm_response(
+                    content="",
+                    tool_calls=[{"id": "c1", "name": "get_weather", "args": {}}],
+                )
+            ]
+            * 2
         )
         ex = AgentExecutor(
-            Agent(name="test", llm=mock_llm, tool_registry=_weather_registry()),
+            Agent(name="test", llm=fake_llm, tool_registry=_weather_registry()),
             max_iterations=2,
         )
 
@@ -341,13 +332,19 @@ class TestExecutorLoopObservability:
         assert span.attributes["agent.name"] == "test"
 
     @pytest.mark.asyncio
-    async def test_failed_recovery_is_recorded(self, mock_llm, recorded_spans):
-        mock_llm.agenerate.return_value = make_fake_llm_response(
-            content="", tool_calls=[{"id": "c1", "name": "strict_weather", "args": {}}]
+    async def test_failed_recovery_is_recorded(self, fake_llm, recorded_spans):
+        fake_llm.script(
+            *[
+                make_fake_llm_response(
+                    content="",
+                    tool_calls=[{"id": "c1", "name": "strict_weather", "args": {}}],
+                )
+            ]
+            * 3
         )
         registry = ToolRegistry()
         registry.register(StrictWeatherTool())
-        ex = AgentExecutor(Agent(name="test", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="test", llm=fake_llm, tool_registry=registry))
 
         with pytest.raises(AgentRecoveryExhausted):
             await ex.run("Weather?")
@@ -359,10 +356,10 @@ class TestExecutorLoopObservability:
 
     @pytest.mark.asyncio
     async def test_an_unexpected_failure_exits_under_its_error_type(
-        self, mock_llm, recorded_spans
+        self, fake_llm, recorded_spans
     ):
-        mock_llm.agenerate.side_effect = RuntimeError("boom")
-        ex = AgentExecutor(Agent(name="test", llm=mock_llm))
+        fake_llm.script(ProviderError("boom"))
+        ex = AgentExecutor(Agent(name="test", llm=fake_llm))
 
         with pytest.raises(AgentThinkError):
             await ex.run("Hi")
@@ -372,12 +369,10 @@ class TestExecutorLoopObservability:
 
     @pytest.mark.asyncio
     async def test_streaming_records_the_same_loop_facts(
-        self, mock_llm, recorded_spans
+        self, fake_llm, recorded_spans
     ):
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(
-            make_text_stream_chunks(["Hi"])
-        )
-        ex = AgentExecutor(Agent(name="test", llm=mock_llm))
+        fake_llm.script_stream(make_text_stream_chunks(["Hi"]))
+        ex = AgentExecutor(Agent(name="test", llm=fake_llm))
 
         async for _event in ex.run_streaming("Hi"):
             pass
@@ -394,7 +389,7 @@ class _CountingTool(Tool):
     description = "Counts its runs"
     input_schema = BaseModel
 
-    def __init__(self, inner_llm: ScriptedLLM | None = None) -> None:
+    def __init__(self, inner_llm: FakeLLMProvider | None = None) -> None:
         self.runs = 0
         self._inner_llm = inner_llm
 
@@ -406,7 +401,7 @@ class _CountingTool(Tool):
 
 
 def _counting_agent(
-    llm: ScriptedLLM,
+    llm: FakeLLMProvider,
     tool: _CountingTool,
     cost_estimator: StaticPricingTable | None = None,
 ) -> Agent:
@@ -435,7 +430,9 @@ def _tool_turn(*call_ids: str):
 
 class TestExecutorUsageLimits:
     async def test_the_request_past_the_limit_is_never_sent(self):
-        llm = ScriptedLLM([_tool_turn("a"), _tool_turn("b"), usage_response("done")])
+        llm = FakeLLMProvider(
+            [_tool_turn("a"), _tool_turn("b"), usage_response("done")]
+        )
         tool = _CountingTool()
         ex = AgentExecutor(
             _counting_agent(llm, tool), usage_limits=UsageLimits(request_limit=2)
@@ -445,12 +442,12 @@ class TestExecutorUsageLimits:
             await ex.run("go")
 
         assert (caught.value.scope, caught.value.limit_name) == ("run", "request_limit")
-        assert llm.vendor_calls == 2
+        assert len(llm.calls) == 2
         assert tool.runs == 2
 
     @pytest.mark.parametrize("streaming", [False, True])
     async def test_parallel_calls_past_the_tool_call_limit_run_none(self, streaming):
-        llm = ScriptedLLM([_tool_turn("a", "b", "c")])
+        llm = FakeLLMProvider([_tool_turn("a", "b", "c")])
         tool = _CountingTool()
         ex = AgentExecutor(
             _counting_agent(llm, tool), usage_limits=UsageLimits(tool_calls_limit=2)
@@ -467,7 +464,7 @@ class TestExecutorUsageLimits:
         assert tool.runs == 0
 
     async def test_the_answer_that_crosses_a_token_limit_is_kept(self):
-        llm = ScriptedLLM(
+        llm = FakeLLMProvider(
             [usage_response("paid answer", input_tokens=10, output_tokens=5)]
         )
         ex = AgentExecutor(
@@ -483,7 +480,7 @@ class TestExecutorUsageLimits:
         assert messages[-1] is caught.value.last_message
 
     async def test_a_streamed_answer_that_crosses_a_limit_is_kept(self):
-        llm = ScriptedLLM(
+        llm = FakeLLMProvider(
             [usage_response("paid answer", input_tokens=10, output_tokens=5)]
         )
         ex = AgentExecutor(
@@ -498,8 +495,8 @@ class TestExecutorUsageLimits:
         assert caught.value.last_message.text == "paid answer"
 
     async def test_a_model_call_inside_a_tool_counts_and_stops_the_run(self):
-        inner = ScriptedLLM([usage_response("summary", input_tokens=100)])
-        llm = ScriptedLLM([_tool_turn("a"), usage_response("done")])
+        inner = FakeLLMProvider([usage_response("summary", input_tokens=100)])
+        llm = FakeLLMProvider([_tool_turn("a"), usage_response("done")])
         tool = _CountingTool(inner_llm=inner)
         ex = AgentExecutor(
             _counting_agent(llm, tool), usage_limits=UsageLimits(input_tokens_limit=50)
@@ -510,10 +507,10 @@ class TestExecutorUsageLimits:
 
         assert caught.value.limit_name == "input_tokens_limit"
         assert caught.value.usage.tokens.input_tokens == 110
-        assert llm.vendor_calls == 1
+        assert len(llm.calls) == 1
 
     async def test_a_guardrails_reply_that_crosses_a_limit_is_not_kept(self):
-        guard_llm = ScriptedLLM([usage_response("guardrail verdict")])
+        guard_llm = FakeLLMProvider([usage_response("guardrail verdict")])
 
         class _ModelGuardrail:
             async def before(self, ctx):
@@ -525,7 +522,7 @@ class TestExecutorUsageLimits:
 
         agent = Agent(
             name="guarded",
-            llm=ScriptedLLM([usage_response("answer")]),
+            llm=FakeLLMProvider([usage_response("answer")]),
             guardrails=[_ModelGuardrail()],
         )
         ex = AgentExecutor(agent, usage_limits=UsageLimits(total_tokens_limit=20))
@@ -539,7 +536,7 @@ class TestExecutorUsageLimits:
         assert [m.text for m in messages] == ["go"]
 
     async def test_a_guardrail_agents_reply_that_crosses_a_limit_is_not_kept(self):
-        judge = Agent(name="judge", llm=ScriptedLLM([usage_response("verdict")]))
+        judge = Agent(name="judge", llm=FakeLLMProvider([usage_response("verdict")]))
 
         class _AgentGuardrail:
             async def before(self, ctx):
@@ -551,7 +548,7 @@ class TestExecutorUsageLimits:
 
         agent = Agent(
             name="guarded",
-            llm=ScriptedLLM([usage_response("answer")]),
+            llm=FakeLLMProvider([usage_response("answer")]),
             guardrails=[_AgentGuardrail()],
         )
         ex = AgentExecutor(agent, usage_limits=UsageLimits(total_tokens_limit=20))
@@ -569,7 +566,7 @@ class TestExecutorUsageLimits:
     ):
         agent = Agent(
             name="guarded",
-            llm=ScriptedLLM([usage_response("secret", output_tokens=5)]),
+            llm=FakeLLMProvider([usage_response("secret", output_tokens=5)]),
             guardrails=[RewritingGuardrail()],
         )
         ex = AgentExecutor(agent, usage_limits=UsageLimits(total_tokens_limit=10))
@@ -588,7 +585,7 @@ class TestExecutorUsageLimits:
     ):
         agent = Agent(
             name="guarded",
-            llm=ScriptedLLM([usage_response("flagged", output_tokens=5)]),
+            llm=FakeLLMProvider([usage_response("flagged", output_tokens=5)]),
             guardrails=[BlockingOutputGuardrail()],
         )
         ex = AgentExecutor(agent, usage_limits=UsageLimits(total_tokens_limit=10))
@@ -604,7 +601,7 @@ class TestExecutorUsageLimits:
 
     @pytest.mark.parametrize("streaming", [False, True])
     async def test_every_tool_call_that_runs_is_charged(self, streaming):
-        llm = ScriptedLLM([_tool_turn("a", "b"), usage_response("done")])
+        llm = FakeLLMProvider([_tool_turn("a", "b"), usage_response("done")])
         ex = AgentExecutor(_counting_agent(llm, _CountingTool()))
 
         with usage_budget() as budget:
@@ -617,7 +614,7 @@ class TestExecutorUsageLimits:
         assert budget.usage.tool_calls == 2
 
     async def test_a_call_reused_after_a_corrective_retry_is_not_charged_again(self):
-        llm = ScriptedLLM(
+        llm = FakeLLMProvider(
             [
                 usage_response(
                     tool_calls=[("a", "count", {}), ("b", "strict_weather", {})]
@@ -647,7 +644,7 @@ class TestExecutorUsageLimits:
     def test_a_cost_limit_needs_the_agents_estimator(self):
         with pytest.raises(ConfigError, match="needs a cost estimator"):
             AgentExecutor(
-                Agent(name="limited", llm=ScriptedLLM([])),
+                Agent(name="limited", llm=FakeLLMProvider([])),
                 usage_limits=UsageLimits(cost_limit=1.0),
             )
 
@@ -655,9 +652,9 @@ class TestExecutorUsageLimits:
         # $1 per 1k tokens: the first answer (15 tokens) leaves 0.015 of 0.02,
         # the second passes it.
         pricing = StaticPricingTable(
-            {"scripted-model": ModelPricing(input_per_1k=1.0, output_per_1k=1.0)}
+            {"fake-model": ModelPricing(input_per_1k=1.0, output_per_1k=1.0)}
         )
-        llm = ScriptedLLM([_tool_turn("a"), usage_response("done")])
+        llm = FakeLLMProvider([_tool_turn("a"), usage_response("done")])
         ex = AgentExecutor(
             _counting_agent(llm, _CountingTool(), cost_estimator=pricing),
             usage_limits=UsageLimits(cost_limit=0.02),
@@ -670,7 +667,7 @@ class TestExecutorUsageLimits:
         assert caught.value.usage.cost == pytest.approx(0.03)
 
     async def test_each_run_starts_its_own_tally(self):
-        llm = ScriptedLLM([usage_response("one"), usage_response("two")])
+        llm = FakeLLMProvider([usage_response("one"), usage_response("two")])
         ex = AgentExecutor(
             Agent(name="limited", llm=llm), usage_limits=UsageLimits(request_limit=1)
         )
@@ -680,7 +677,7 @@ class TestExecutorUsageLimits:
         assert ex.usage_limits == UsageLimits(request_limit=1)
 
     async def test_a_run_counts_toward_an_enclosing_budget(self):
-        llm = ScriptedLLM([_tool_turn("a"), usage_response("done")])
+        llm = FakeLLMProvider([_tool_turn("a"), usage_response("done")])
         ex = AgentExecutor(_counting_agent(llm, _CountingTool()))
 
         with usage_budget() as budget:

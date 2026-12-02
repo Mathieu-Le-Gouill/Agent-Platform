@@ -13,7 +13,7 @@ from agent_platform.core.usage import (
 )
 from agent_platform.evals.runner import EvalRunner
 from agent_platform.evals.schemas import EvalCase, EvalOutput
-from tests.helpers.usage import ScriptedLLM, usage_response
+from tests.helpers.llm import FakeLLMProvider, usage_response
 
 
 class _StubScorer:
@@ -172,7 +172,7 @@ class TestEvalRunnerUsageLimits:
         assert cancelled.is_set()
 
     async def test_a_budget_the_target_opens_fails_only_its_case(self):
-        llm = ScriptedLLM([usage_response("ok"), usage_response("never")])
+        llm = FakeLLMProvider([usage_response("ok"), usage_response("never")])
 
         async def target(case):
             with usage_budget(UsageLimits(request_limit=1 if case.id == "ok" else 0)):
@@ -192,7 +192,7 @@ class TestEvalRunnerUsageLimits:
         assert "request_limit" in results["capped"].error
 
     async def test_a_host_budget_caps_model_calls_across_cases(self):
-        llm = ScriptedLLM([usage_response("ok"), usage_response("never")])
+        llm = FakeLLMProvider([usage_response("ok"), usage_response("never")])
 
         async def target(case):
             response = await llm.agenerate(Prompt.build(system="judge"))
@@ -207,7 +207,7 @@ class TestEvalRunnerUsageLimits:
                 )
 
         assert budget.usage.requests == 1
-        assert llm.vendor_calls == 1
+        assert len(llm.calls) == 1
 
 
 class TestEvalRunnerConcurrency:

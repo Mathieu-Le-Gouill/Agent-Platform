@@ -28,7 +28,8 @@ from agent_platform.core.token_usage import TokenUsageAggregator
 from agent_platform.core.usage import UsageLimitExceeded, UsageLimits
 from agent_platform.integrations.persistence import SQLiteCheckpointer
 from tests.helpers import make_fake_llm_response
-from tests.helpers.usage import ScriptedLLM, usage_response
+from tests.helpers.agents import invoke_agent_span
+from tests.helpers.llm import FakeLLMProvider, usage_response
 
 
 def _usage(input_tokens: int, output_tokens: int, *, requests: int) -> Usage:
@@ -55,70 +56,70 @@ def registry():
 
 
 class TestConversationConstruction:
-    def test_empty_history(self, mock_llm):
-        agent = ConversationAgent(name="conv", llm=mock_llm)
+    def test_empty_history(self, fake_llm):
+        agent = ConversationAgent(name="conv", llm=fake_llm)
         assert agent.history == []
 
-    def test_default_max_iterations(self, mock_llm):
-        agent = ConversationAgent(name="conv", llm=mock_llm)
+    def test_default_max_iterations(self, fake_llm):
+        agent = ConversationAgent(name="conv", llm=fake_llm)
         assert agent._executor.max_iterations == 10
 
-    def test_custom_max_iterations(self, mock_llm):
-        agent = ConversationAgent(name="conv", llm=mock_llm, max_iterations=3)
+    def test_custom_max_iterations(self, fake_llm):
+        agent = ConversationAgent(name="conv", llm=fake_llm, max_iterations=3)
         assert agent._executor.max_iterations == 3
 
-    def test_max_history_turns_default(self, mock_llm):
-        agent = ConversationAgent(name="conv", llm=mock_llm)
+    def test_max_history_turns_default(self, fake_llm):
+        agent = ConversationAgent(name="conv", llm=fake_llm)
         assert agent._context_strategy is None
 
-    def test_max_history_turns_builds_turn_count_strategy(self, mock_llm):
-        agent = ConversationAgent(name="conv", llm=mock_llm, max_history_turns=2)
+    def test_max_history_turns_builds_turn_count_strategy(self, fake_llm):
+        agent = ConversationAgent(name="conv", llm=fake_llm, max_history_turns=2)
         assert isinstance(agent._context_strategy, TurnCountStrategy)
 
-    def test_context_strategy_and_max_history_turns_conflict_raises(self, mock_llm):
+    def test_context_strategy_and_max_history_turns_conflict_raises(self, fake_llm):
         with pytest.raises(ValueError, match="not both"):
             ConversationAgent(
                 name="conv",
-                llm=mock_llm,
+                llm=fake_llm,
                 max_history_turns=2,
                 context_strategy=TurnCountStrategy(2),
             )
 
-    def test_conversation_id_default(self, mock_llm):
-        agent = ConversationAgent(name="conv", llm=mock_llm)
+    def test_conversation_id_default(self, fake_llm):
+        agent = ConversationAgent(name="conv", llm=fake_llm)
         assert agent.conversation_id is not None
 
-    def test_conversation_id_custom(self, mock_llm):
+    def test_conversation_id_custom(self, fake_llm):
         from uuid import uuid4
 
         cid = uuid4()
-        agent = ConversationAgent(name="conv", llm=mock_llm, conversation_id=cid)
+        agent = ConversationAgent(name="conv", llm=fake_llm, conversation_id=cid)
         assert agent.conversation_id == cid
 
 
 class TestConversationHistory:
-    def test_add_user_message(self, mock_llm):
-        agent = ConversationAgent(name="conv", llm=mock_llm)
+    def test_add_user_message(self, fake_llm):
+        agent = ConversationAgent(name="conv", llm=fake_llm)
         agent.add_user_message("Hello")
         assert len(agent.history) == 1
         assert agent.history[0].content == "Hello"
         assert agent.history[0].role.value == "user"
 
-    def test_clear_history(self, mock_llm):
-        agent = ConversationAgent(name="conv", llm=mock_llm)
+    def test_clear_history(self, fake_llm):
+        agent = ConversationAgent(name="conv", llm=fake_llm)
         agent.add_user_message("Hello")
         agent.clear_history()
         assert agent.history == []
 
-    def test_history_is_copy(self, mock_llm):
-        agent = ConversationAgent(name="conv", llm=mock_llm)
+    def test_history_is_copy(self, fake_llm):
+        agent = ConversationAgent(name="conv", llm=fake_llm)
         agent.add_user_message("Hello")
         h = agent.history
         h.append(UserMessage(content="Extra"))
         assert len(agent.history) == 1
 
-    def test_multiple_user_messages(self, mock_llm):
-        agent = ConversationAgent(name="conv", llm=mock_llm)
+    def test_multiple_user_messages(self, fake_llm):
+        agent = ConversationAgent(name="conv", llm=fake_llm)
         agent.add_user_message("First")
         agent.add_user_message("Second")
         assert len(agent.history) == 2
@@ -126,9 +127,9 @@ class TestConversationHistory:
 
 class TestConversationChat:
     @pytest.mark.asyncio
-    async def test_simple_chat_appends_to_history(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hello back")
-        agent = ConversationAgent(name="conv", llm=mock_llm)
+    async def test_simple_chat_appends_to_history(self, fake_llm):
+        fake_llm.script(make_fake_llm_response(content="Hello back"))
+        agent = ConversationAgent(name="conv", llm=fake_llm)
         result = await agent.chat("Hi")
         assert result == "Hello back"
         assert len(agent.history) == 2
@@ -136,81 +137,72 @@ class TestConversationChat:
         assert agent.history[1].content == "Hello back"
 
     @pytest.mark.asyncio
-    async def test_chat_with_system_prompt(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Sure")
+    async def test_chat_with_system_prompt(self, fake_llm):
+        fake_llm.script(make_fake_llm_response(content="Sure"))
         agent = ConversationAgent(
             name="sys",
-            llm=mock_llm,
+            llm=fake_llm,
             system_prompt="You are helpful.",
         )
         await agent.chat("Do something")
-        call_kwargs = mock_llm.agenerate.call_args[1]
-        prompt = call_kwargs["prompt"]
+        prompt = fake_llm.calls[-1].prompt
         assert prompt.system_prompt() == "You are helpful."
 
     @pytest.mark.asyncio
-    async def test_chat_accumulates_history(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(
-            content="First response"
+    async def test_chat_accumulates_history(self, fake_llm):
+        fake_llm.script(
+            make_fake_llm_response(content="First response"),
+            make_fake_llm_response(content="Second response"),
         )
-        agent = ConversationAgent(name="conv", llm=mock_llm)
+        agent = ConversationAgent(name="conv", llm=fake_llm)
         await agent.chat("First message")
         assert len(agent.history) == 2
 
-        mock_llm.agenerate.return_value = make_fake_llm_response(
-            content="Second response"
-        )
         await agent.chat("Second message")
         assert len(agent.history) == 4
         assert agent.history[2].content == "Second message"
         assert agent.history[3].content == "Second response"
 
     @pytest.mark.asyncio
-    async def test_chat_includes_history_in_prompt(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="R1")
-        agent = ConversationAgent(name="conv", llm=mock_llm)
+    async def test_chat_includes_history_in_prompt(self, fake_llm):
+        fake_llm.script(
+            make_fake_llm_response(content="R1"),
+            make_fake_llm_response(content="R2"),
+        )
+        agent = ConversationAgent(name="conv", llm=fake_llm)
         await agent.chat("First")
 
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="R2")
         await agent.chat("Second")
 
-        call_kwargs = mock_llm.agenerate.call_args[1]
-        prompt = call_kwargs["prompt"]
-        messages = prompt.messages
+        messages = fake_llm.calls[-1].prompt.messages
         assert len(messages) == 3
         assert messages[0].content == "First"
         assert messages[1].content == "R1"
         assert messages[2].content == "Second"
 
     @pytest.mark.asyncio
-    async def test_chat_clear_history(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="R1")
-        agent = ConversationAgent(name="conv", llm=mock_llm)
+    async def test_chat_clear_history(self, fake_llm):
+        fake_llm.script(make_fake_llm_response(content="R1"))
+        agent = ConversationAgent(name="conv", llm=fake_llm)
         await agent.chat("First")
         agent.clear_history()
         assert len(agent.history) == 0
 
     @pytest.mark.asyncio
-    async def test_chat_with_tool_round(self, mock_llm, registry):
-        call_count = 0
-
-        async def gen(**kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return make_fake_llm_response(
-                    content="",
-                    tool_calls=[
-                        {"id": "c1", "name": "echo", "args": {"text": "hello"}},
-                    ],
-                )
-            return make_fake_llm_response(content="Echoed: hello")
-
-        mock_llm.agenerate.side_effect = gen
+    async def test_chat_with_tool_round(self, fake_llm, registry):
+        fake_llm.script(
+            make_fake_llm_response(
+                content="",
+                tool_calls=[
+                    {"id": "c1", "name": "echo", "args": {"text": "hello"}},
+                ],
+            ),
+            make_fake_llm_response(content="Echoed: hello"),
+        )
 
         agent = ConversationAgent(
             name="tool-conv",
-            llm=mock_llm,
+            llm=fake_llm,
             tool_registry=registry,
         )
         result = await agent.chat("Say hello")
@@ -220,11 +212,11 @@ class TestConversationChat:
 
 class TestConversationTruncation:
     @pytest.mark.asyncio
-    async def test_truncation_drops_oldest_turns(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Response")
+    async def test_truncation_drops_oldest_turns(self, fake_llm):
+        fake_llm.script(*[make_fake_llm_response(content="Response")] * 2)
         agent = ConversationAgent(
             name="trunc",
-            llm=mock_llm,
+            llm=fake_llm,
             max_history_turns=1,
         )
 
@@ -237,11 +229,11 @@ class TestConversationTruncation:
         assert agent.history[1].content == "Response"
 
     @pytest.mark.asyncio
-    async def test_truncation_preserves_system_prompt(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Response")
+    async def test_truncation_preserves_system_prompt(self, fake_llm):
+        fake_llm.script(*[make_fake_llm_response(content="Response")] * 2)
         agent = ConversationAgent(
             name="trunc-sys",
-            llm=mock_llm,
+            llm=fake_llm,
             system_prompt="System msg",
             max_history_turns=1,
         )
@@ -253,15 +245,15 @@ class TestConversationTruncation:
         assert agent.history[1].content == "Response"
 
     @pytest.mark.asyncio
-    async def test_custom_context_strategy_is_used(self, mock_llm):
+    async def test_custom_context_strategy_is_used(self, fake_llm):
         class _KeepLastTwo:
             async def trim(self, history):
                 return history[-2:]
 
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Response")
+        fake_llm.script(*[make_fake_llm_response(content="Response")] * 2)
         agent = ConversationAgent(
             name="custom-strategy",
-            llm=mock_llm,
+            llm=fake_llm,
             context_strategy=_KeepLastTwo(),
         )
         await agent.chat("Turn 1")
@@ -271,9 +263,9 @@ class TestConversationTruncation:
         assert agent.history[1].content == "Response"
 
     @pytest.mark.asyncio
-    async def test_no_truncation_when_not_set(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="R")
-        agent = ConversationAgent(name="no-trunc", llm=mock_llm)
+    async def test_no_truncation_when_not_set(self, fake_llm):
+        fake_llm.script(*[make_fake_llm_response(content="R")] * 5)
+        agent = ConversationAgent(name="no-trunc", llm=fake_llm)
 
         for i in range(5):
             await agent.chat(f"Turn {i}")
@@ -396,7 +388,7 @@ async def test_transcribe_search_summarize_integration():
 class TestConversationCheckpointing:
     @pytest.mark.asyncio
     async def test_chat_saves_history_when_checkpointer_set(self):
-        llm = ScriptedLLM([usage_response("Hi back")])
+        llm = FakeLLMProvider([usage_response("Hi back")])
         checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
         agent = ConversationAgent(name="conv", llm=llm, checkpointer=checkpointer)
 
@@ -409,7 +401,7 @@ class TestConversationCheckpointing:
 
     @pytest.mark.asyncio
     async def test_saved_record_carries_the_cumulative_usage(self):
-        llm = ScriptedLLM([usage_response("Hi back"), usage_response("Again")])
+        llm = FakeLLMProvider([usage_response("Hi back"), usage_response("Again")])
         checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
         agent = ConversationAgent(
             name="conv",
@@ -428,18 +420,18 @@ class TestConversationCheckpointing:
         assert saved.messages == agent.history
 
     @pytest.mark.asyncio
-    async def test_no_checkpointer_by_default(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
-        agent = ConversationAgent(name="conv", llm=mock_llm)
+    async def test_no_checkpointer_by_default(self, fake_llm):
+        fake_llm.script(make_fake_llm_response(content="Hi back"))
+        agent = ConversationAgent(name="conv", llm=fake_llm)
         await agent.chat("Hi")
         assert agent._checkpointer is None
 
     @pytest.mark.asyncio
-    async def test_resume_reconstructs_history(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
+    async def test_resume_reconstructs_history(self, fake_llm):
+        fake_llm.script(make_fake_llm_response(content="Hi back"))
         checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
         original = ConversationAgent(
-            name="conv", llm=mock_llm, checkpointer=checkpointer
+            name="conv", llm=fake_llm, checkpointer=checkpointer
         )
         await original.chat("Hi")
         cid = original.conversation_id
@@ -448,7 +440,7 @@ class TestConversationCheckpointing:
             conversation_id=cid,
             checkpointer=checkpointer,
             name="conv",
-            llm=mock_llm,
+            llm=fake_llm,
         )
 
         assert resumed.conversation_id == cid
@@ -456,7 +448,7 @@ class TestConversationCheckpointing:
         assert resumed.history[0].content == "Hi"
 
     @pytest.mark.asyncio
-    async def test_resume_with_no_saved_state_starts_empty(self, mock_llm):
+    async def test_resume_with_no_saved_state_starts_empty(self, fake_llm):
         from uuid import uuid4
 
         checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
@@ -464,7 +456,7 @@ class TestConversationCheckpointing:
             conversation_id=uuid4(),
             checkpointer=checkpointer,
             name="conv",
-            llm=mock_llm,
+            llm=fake_llm,
         )
         assert resumed.history == []
 
@@ -484,7 +476,7 @@ class TestConversationCheckpointing:
             conversation_id=cid,
             checkpointer=checkpointer,
             name="conv",
-            llm=ScriptedLLM([usage_response("Hello")]),
+            llm=FakeLLMProvider([usage_response("Hello")]),
             token_usage_aggregator=aggregator,
         )
 
@@ -506,7 +498,7 @@ class TestConversationCheckpointing:
             conversation_id=cid,
             checkpointer=checkpointer,
             name="conv",
-            llm=ScriptedLLM([usage_response("Hello")]),
+            llm=FakeLLMProvider([usage_response("Hello")]),
         )
 
         await resumed.chat("Hi")
@@ -518,7 +510,7 @@ class TestConversationCheckpointing:
 
     @pytest.mark.asyncio
     async def test_saved_usage_is_cumulative_without_an_aggregator(self):
-        llm = ScriptedLLM([usage_response("Hello"), usage_response("Hello")])
+        llm = FakeLLMProvider([usage_response("Hello"), usage_response("Hello")])
         checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
         agent = ConversationAgent(name="conv", llm=llm, checkpointer=checkpointer)
 
@@ -534,7 +526,7 @@ class TestConversationCheckpointing:
     async def test_resume_after_a_restart_with_sqlite_matches_history_and_usage(
         self, tmp_path
     ):
-        llm = ScriptedLLM([usage_response("Hi back")])
+        llm = FakeLLMProvider([usage_response("Hi back")])
         db = tmp_path / "conversations.db"
         original = ConversationAgent(
             name="conv",
@@ -573,12 +565,12 @@ class _FailingOnceCheckpointer(InMemoryCheckpointer[ConversationRecord]):
 class TestConversationUsageLimits:
     async def test_the_saved_usage_carries_its_cost(self):
         pricing = StaticPricingTable(
-            {"scripted-model": ModelPricing(input_per_1k=1.0, output_per_1k=1.0)}
+            {"fake-model": ModelPricing(input_per_1k=1.0, output_per_1k=1.0)}
         )
         checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
         agent = ConversationAgent(
             name="conv",
-            llm=ScriptedLLM([usage_response("one")]),
+            llm=FakeLLMProvider([usage_response("one")]),
             checkpointer=checkpointer,
             cost_estimator=pricing,
         )
@@ -593,12 +585,12 @@ class TestConversationUsageLimits:
         with pytest.raises(ConfigError, match="needs a cost estimator"):
             ConversationAgent(
                 name="conv",
-                llm=ScriptedLLM([]),
+                llm=FakeLLMProvider([]),
                 conversation_usage_limits=UsageLimits(cost_limit=1.0),
             )
 
     async def test_the_conversation_limit_spans_turns(self):
-        llm = ScriptedLLM([usage_response("one"), usage_response("two")])
+        llm = FakeLLMProvider([usage_response("one"), usage_response("two")])
         checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
         agent = ConversationAgent(
             name="conv",
@@ -612,7 +604,7 @@ class TestConversationUsageLimits:
             await agent.chat("Again")
 
         assert caught.value.scope == "conversation"
-        assert llm.vendor_calls == 1
+        assert len(llm.calls) == 1
         saved = await checkpointer.load(str(agent.conversation_id))
         assert saved is not None
         assert saved.usage.requests == 1
@@ -623,7 +615,7 @@ class TestConversationUsageLimits:
         await checkpointer.save(
             str(cid), ConversationRecord(usage=_usage(5, 5, requests=1))
         )
-        llm = ScriptedLLM([usage_response("never")])
+        llm = FakeLLMProvider([usage_response("never")])
         resumed = await ConversationAgent.resume(
             conversation_id=cid,
             checkpointer=checkpointer,
@@ -635,10 +627,10 @@ class TestConversationUsageLimits:
         with pytest.raises(UsageLimitExceeded):
             await resumed.chat("Hi")
 
-        assert llm.vendor_calls == 0
+        assert llm.calls == []
 
     async def test_each_turn_gets_its_own_run_limit(self):
-        llm = ScriptedLLM([usage_response("one"), usage_response("two")])
+        llm = FakeLLMProvider([usage_response("one"), usage_response("two")])
         agent = ConversationAgent(
             name="conv", llm=llm, usage_limits=UsageLimits(request_limit=1)
         )
@@ -647,10 +639,10 @@ class TestConversationUsageLimits:
         assert await agent.chat("Again") == "two"
 
     async def test_a_crossing_answer_is_kept_and_a_refused_summary_still_saves(self):
-        main = ScriptedLLM(
+        main = FakeLLMProvider(
             [usage_response("paid answer", input_tokens=10, output_tokens=5)]
         )
-        summarizer = ScriptedLLM([usage_response("summary")])
+        summarizer = FakeLLMProvider([usage_response("summary")])
         checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
         agent = ConversationAgent(
             name="conv",
@@ -664,7 +656,7 @@ class TestConversationUsageLimits:
         with pytest.raises(UsageLimitExceeded):
             await agent.chat("Hi")
 
-        assert summarizer.vendor_calls == 0
+        assert summarizer.calls == []
         assert [m.text for m in agent.history] == [
             "an earlier turn",
             "Hi",
@@ -676,8 +668,8 @@ class TestConversationUsageLimits:
         assert saved.usage == _usage(10, 5, requests=1)
 
     async def test_a_summary_refused_after_an_answered_turn_keeps_the_answer(self):
-        main = ScriptedLLM([usage_response("answer")])
-        summarizer = ScriptedLLM([usage_response("summary")])
+        main = FakeLLMProvider([usage_response("answer")])
+        summarizer = FakeLLMProvider([usage_response("summary")])
         checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
         agent = ConversationAgent(
             name="conv",
@@ -690,14 +682,14 @@ class TestConversationUsageLimits:
 
         assert await agent.chat("Hi") == "answer"
 
-        assert summarizer.vendor_calls == 0
+        assert summarizer.calls == []
         saved = await checkpointer.load(str(agent.conversation_id))
         assert saved is not None
         assert len(saved.messages) == 3
 
     async def test_a_summary_counts_toward_the_conversation(self):
-        main = ScriptedLLM([usage_response("answer")])
-        summarizer = ScriptedLLM([usage_response("summary", input_tokens=30)])
+        main = FakeLLMProvider([usage_response("answer")])
+        summarizer = FakeLLMProvider([usage_response("summary", input_tokens=30)])
         agent = ConversationAgent(
             name="conv",
             llm=main,
@@ -711,7 +703,7 @@ class TestConversationUsageLimits:
 
     @pytest.mark.parametrize("which", ["usage_limits", "conversation_usage_limits"])
     async def test_a_fork_keeps_the_limits(self, which):
-        llm = ScriptedLLM([usage_response("never")])
+        llm = FakeLLMProvider([usage_response("never")])
         agent = ConversationAgent(
             name="conv", llm=llm, **{which: UsageLimits(request_limit=0)}
         )
@@ -723,17 +715,17 @@ class TestConversationUsageLimits:
             await fork.chat("Hi")
         expected_scope = "run" if which == "usage_limits" else "conversation"
         assert caught.value.scope == expected_scope
-        assert llm.vendor_calls == 0
+        assert llm.calls == []
 
 
 class TestConversationSaveFailure:
     @pytest.mark.asyncio
     async def test_a_failed_save_after_a_successful_turn_raises_with_the_answer(
-        self, mock_llm
+        self, fake_llm
     ):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
+        fake_llm.script(make_fake_llm_response(content="Hi back"))
         checkpointer = _FailingOnceCheckpointer()
-        agent = ConversationAgent(name="conv", llm=mock_llm, checkpointer=checkpointer)
+        agent = ConversationAgent(name="conv", llm=fake_llm, checkpointer=checkpointer)
 
         with pytest.raises(ConversationSaveError) as caught:
             await agent.chat("Hi")
@@ -745,10 +737,10 @@ class TestConversationSaveFailure:
         assert await checkpointer.load(str(agent.conversation_id)) is None
 
     @pytest.mark.asyncio
-    async def test_the_next_successful_save_persists_the_unsaved_turn(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
+    async def test_the_next_successful_save_persists_the_unsaved_turn(self, fake_llm):
+        fake_llm.script(*[make_fake_llm_response(content="Hi back")] * 2)
         checkpointer = _FailingOnceCheckpointer()
-        agent = ConversationAgent(name="conv", llm=mock_llm, checkpointer=checkpointer)
+        agent = ConversationAgent(name="conv", llm=fake_llm, checkpointer=checkpointer)
         with pytest.raises(ConversationSaveError):
             await agent.chat("Hi")
 
@@ -761,22 +753,22 @@ class TestConversationSaveFailure:
 
 class TestConversationTurnLock:
     @pytest.mark.asyncio
-    async def test_overlapping_chats_both_land_in_history_in_order(self, mock_llm):
+    async def test_overlapping_chats_both_land_in_history_in_order(self, fake_llm):
         first_started = asyncio.Event()
         release_first = asyncio.Event()
         calls: list[str] = []
 
-        async def gen(**kwargs):
-            last = kwargs["prompt"].messages[-1].text
+        async def gen(call):
+            last = call.prompt.messages[-1].text
             calls.append(last)
             if last == "first":
                 first_started.set()
                 await release_first.wait()
             return make_fake_llm_response(content=f"answer to {last}")
 
-        mock_llm.agenerate.side_effect = gen
+        fake_llm.script(gen, gen)
         checkpointer: InMemoryCheckpointer[ConversationRecord] = InMemoryCheckpointer()
-        agent = ConversationAgent(name="conv", llm=mock_llm, checkpointer=checkpointer)
+        agent = ConversationAgent(name="conv", llm=fake_llm, checkpointer=checkpointer)
 
         first = asyncio.create_task(agent.chat("first"))
         await asyncio.wait_for(first_started.wait(), timeout=1)
@@ -797,20 +789,20 @@ class TestConversationTurnLock:
 
 class TestConversationTokenUsage:
     @pytest.mark.asyncio
-    async def test_zero_usage_without_aggregator(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
-        agent = ConversationAgent(name="conv", llm=mock_llm)
+    async def test_zero_usage_without_aggregator(self, fake_llm):
+        fake_llm.script(make_fake_llm_response(content="Hi back"))
+        agent = ConversationAgent(name="conv", llm=fake_llm)
 
         await agent.chat("Hi")
 
         assert agent.token_usage == TokenUsage.zero()
 
     @pytest.mark.asyncio
-    async def test_records_usage_under_conversation_id(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
+    async def test_records_usage_under_conversation_id(self, fake_llm):
+        fake_llm.script(make_fake_llm_response(content="Hi back"))
         aggregator = TokenUsageAggregator()
         agent = ConversationAgent(
-            name="conv", llm=mock_llm, token_usage_aggregator=aggregator
+            name="conv", llm=fake_llm, token_usage_aggregator=aggregator
         )
 
         await agent.chat("Hi")
@@ -821,10 +813,10 @@ class TestConversationTokenUsage:
         )
 
     @pytest.mark.asyncio
-    async def test_accumulates_across_turns(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
+    async def test_accumulates_across_turns(self, fake_llm):
+        fake_llm.script(*[make_fake_llm_response(content="Hi back")] * 2)
         agent = ConversationAgent(
-            name="conv", llm=mock_llm, token_usage_aggregator=TokenUsageAggregator()
+            name="conv", llm=fake_llm, token_usage_aggregator=TokenUsageAggregator()
         )
 
         await agent.chat("Hi")
@@ -833,14 +825,14 @@ class TestConversationTokenUsage:
         assert agent.token_usage == TokenUsage(input_tokens=20, output_tokens=10)
 
     @pytest.mark.asyncio
-    async def test_two_conversations_do_not_share_usage(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
+    async def test_two_conversations_do_not_share_usage(self, fake_llm):
+        fake_llm.script(make_fake_llm_response(content="Hi back"))
         shared = TokenUsageAggregator()
         first = ConversationAgent(
-            name="conv", llm=mock_llm, token_usage_aggregator=shared
+            name="conv", llm=fake_llm, token_usage_aggregator=shared
         )
         second = ConversationAgent(
-            name="conv", llm=mock_llm, token_usage_aggregator=shared
+            name="conv", llm=fake_llm, token_usage_aggregator=shared
         )
 
         await first.chat("Hi")
@@ -850,14 +842,14 @@ class TestConversationTokenUsage:
 
 
 class TestWithConversation:
-    def test_fork_shares_configuration_and_starts_empty(self, mock_llm, registry):
+    def test_fork_shares_configuration_and_starts_empty(self, fake_llm, registry):
         checkpointer = InMemoryCheckpointer()
         strategy = TurnCountStrategy(3)
         generation_config = MagicMock()
         cost_estimator = MagicMock()
         template = ConversationAgent(
             name="conv",
-            llm=mock_llm,
+            llm=fake_llm,
             tool_registry=registry,
             system_prompt="be brief",
             model="m",
@@ -876,7 +868,7 @@ class TestWithConversation:
         assert fork.conversation_id == cid
         assert fork.history == []
         assert fork.name == "conv"
-        assert fork._llm is mock_llm
+        assert fork._llm is fake_llm
         assert fork.tool_registry is registry
         assert fork.system_prompt == "be brief"
         assert fork._model == "m"
@@ -887,10 +879,10 @@ class TestWithConversation:
         assert fork._cost_estimator is cost_estimator
 
     @pytest.mark.asyncio
-    async def test_fork_has_its_own_usage_aggregator(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
+    async def test_fork_has_its_own_usage_aggregator(self, fake_llm):
+        fake_llm.script(make_fake_llm_response(content="Hi back"))
         template = ConversationAgent(
-            name="conv", llm=mock_llm, token_usage_aggregator=TokenUsageAggregator()
+            name="conv", llm=fake_llm, token_usage_aggregator=TokenUsageAggregator()
         )
         fork = template.with_conversation(uuid4())
 
@@ -899,8 +891,8 @@ class TestWithConversation:
         assert fork.token_usage == TokenUsage(input_tokens=10, output_tokens=5)
         assert template.token_usage == TokenUsage.zero()
 
-    def test_fork_has_no_aggregator_when_template_has_none(self, mock_llm):
-        template = ConversationAgent(name="conv", llm=mock_llm)
+    def test_fork_has_no_aggregator_when_template_has_none(self, fake_llm):
+        template = ConversationAgent(name="conv", llm=fake_llm)
 
         fork = template.with_conversation(uuid4())
 
@@ -911,14 +903,14 @@ class TestWithConversation:
 class TestConversationTracing:
     @pytest.mark.asyncio
     async def test_chat_sets_conversation_id_span_attribute(
-        self, mock_llm, recorded_spans
+        self, fake_llm, recorded_spans
     ):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="Hi back")
-        agent = ConversationAgent(name="conv", llm=mock_llm)
+        fake_llm.script(make_fake_llm_response(content="Hi back"))
+        agent = ConversationAgent(name="conv", llm=fake_llm)
 
         await agent.chat("Hi")
 
-        (span,) = recorded_spans.get_finished_spans()
+        span = invoke_agent_span(recorded_spans)
         assert span.attributes["conversation.id"] == str(agent.conversation_id)
 
 
@@ -949,7 +941,7 @@ def _roles(messages) -> list[str]:
 class TestConversationFailedTurn:
     @pytest.mark.asyncio
     async def test_an_llm_error_keeps_the_completed_tool_round(self, registry):
-        llm = ScriptedLLM([_tool_call_response(), RuntimeError("boom")])
+        llm = FakeLLMProvider([_tool_call_response(), RuntimeError("boom")])
         checkpointer = InMemoryCheckpointer()
         agent = ConversationAgent(
             name="conv",
@@ -973,15 +965,20 @@ class TestConversationFailedTurn:
         llm.script(usage_response("fine"))
         await agent.chat("Again")
 
-        assert _roles(llm.prompts[-1].messages) == ["user", "assistant", "tool", "user"]
+        assert _roles(llm.calls[-1].prompt.messages) == [
+            "user",
+            "assistant",
+            "tool",
+            "user",
+        ]
 
     @pytest.mark.asyncio
-    async def test_max_iterations_keeps_the_tool_rounds(self, mock_llm, registry):
-        mock_llm.agenerate.side_effect = lambda **kw: _tool_call_response()
+    async def test_max_iterations_keeps_the_tool_rounds(self, fake_llm, registry):
+        fake_llm.script(_tool_call_response())
         checkpointer = InMemoryCheckpointer()
         agent = ConversationAgent(
             name="conv",
-            llm=mock_llm,
+            llm=fake_llm,
             tool_registry=registry,
             max_iterations=1,
             checkpointer=checkpointer,
@@ -996,15 +993,15 @@ class TestConversationFailedTurn:
         assert _roles(saved.messages) == expected
 
     @pytest.mark.asyncio
-    async def test_a_cancelled_act_leaves_no_tool_call_without_results(self, mock_llm):
+    async def test_a_cancelled_act_leaves_no_tool_call_without_results(self, fake_llm):
         hanging = _HangingTool()
         registry = ToolRegistry()
         registry.register(hanging)
-        mock_llm.agenerate.side_effect = lambda **kw: _tool_call_response(name="hang")
+        fake_llm.script(_tool_call_response(name="hang"))
         checkpointer = InMemoryCheckpointer()
         agent = ConversationAgent(
             name="conv",
-            llm=mock_llm,
+            llm=fake_llm,
             tool_registry=registry,
             checkpointer=checkpointer,
         )
@@ -1020,12 +1017,12 @@ class TestConversationFailedTurn:
 
     @pytest.mark.asyncio
     async def test_a_failing_save_does_not_replace_the_original_error(
-        self, mock_llm, caplog
+        self, fake_llm, caplog
     ):
-        mock_llm.agenerate.side_effect = RuntimeError("boom")
+        fake_llm.script(ProviderError("boom"))
         checkpointer = MagicMock()
         checkpointer.save = AsyncMock(side_effect=OSError("disk full"))
-        agent = ConversationAgent(name="conv", llm=mock_llm, checkpointer=checkpointer)
+        agent = ConversationAgent(name="conv", llm=fake_llm, checkpointer=checkpointer)
 
         with caplog.at_level(logging.ERROR), pytest.raises(AgentThinkError):
             await agent.chat("Hi")

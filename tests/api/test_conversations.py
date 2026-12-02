@@ -12,10 +12,9 @@ from tests.helpers import make_fake_llm_response
 
 
 @pytest.fixture
-def template(mock_llm):
-    mock_llm.agenerate.return_value = make_fake_llm_response(content="reply")
+def template(fake_llm):
     return ConversationAgent(
-        name="t", llm=mock_llm, token_usage_aggregator=TokenUsageAggregator()
+        name="t", llm=fake_llm, token_usage_aggregator=TokenUsageAggregator()
     )
 
 
@@ -89,17 +88,17 @@ class TestEviction:
 
 class TestTurns:
     async def test_turns_on_one_conversation_run_one_after_the_other(
-        self, template, mock_llm
+        self, template, fake_llm
     ):
         events: list[str] = []
 
-        async def slow_generate(**kwargs):
+        async def slow_generate(call):
             events.append("start")
             await asyncio.sleep(0.01)
             events.append("end")
             return make_fake_llm_response(content="reply")
 
-        mock_llm.agenerate.side_effect = slow_generate
+        fake_llm.script(slow_generate, slow_generate)
         conversation = ConversationStore(template, max_per_key=2).create("a")
 
         async def turn(text: str) -> None:
@@ -117,19 +116,19 @@ class TestTurns:
         ]
 
     async def test_turn_completes_when_its_conversation_is_evicted_midway(
-        self, template, mock_llm
+        self, template, fake_llm
     ):
         store = ConversationStore(template, max_per_key=1)
         conversation = store.create("a")
         started = asyncio.Event()
         release = asyncio.Event()
 
-        async def blocked_generate(**kwargs):
+        async def blocked_generate(call):
             started.set()
             await release.wait()
             return make_fake_llm_response(content="reply")
 
-        mock_llm.agenerate.side_effect = blocked_generate
+        fake_llm.script(blocked_generate)
 
         async def turn() -> str:
             async with conversation.lock:

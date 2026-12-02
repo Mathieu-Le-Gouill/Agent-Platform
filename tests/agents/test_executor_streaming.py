@@ -16,11 +16,7 @@ from agent_platform.core.interfaces.llm.response import (
     ToolCallDelta,
 )
 from agent_platform.core.schemas.message import UserMessage
-from tests.helpers import (
-    make_fake_stream,
-    make_text_stream_chunks,
-    make_tool_call_stream_chunks,
-)
+from tests.helpers import make_text_stream_chunks, make_tool_call_stream_chunks
 from tests.helpers.agents import (
     Answer,
     BlockingOutputGuardrail,
@@ -32,57 +28,46 @@ from tests.helpers.agents import (
 
 class TestExecutorRunStreaming:
     @pytest.mark.asyncio
-    async def test_direct_response_yields_text(self, mock_llm):
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(
-            make_text_stream_chunks(["Hello ", "world"])
-        )
-        agent = Agent(name="test", llm=mock_llm)
+    async def test_direct_response_yields_text(self, fake_llm):
+        fake_llm.script_stream(make_text_stream_chunks(["Hello ", "world"]))
+        agent = Agent(name="test", llm=fake_llm)
         ex = AgentExecutor(agent)
         events = [e async for e in ex.run_streaming("Hi")]
         assert events == ["Hello ", "world"]
 
     @pytest.mark.asyncio
-    async def test_tool_round_then_final_answer(self, mock_llm):
-        call_count = 0
-
-        def stream_side_effect(**kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return make_fake_stream(
-                    make_tool_call_stream_chunks(
-                        [
-                            {
-                                "id": "c1",
-                                "name": "get_weather",
-                                "args": {"location": "Paris"},
-                            }
-                        ]
-                    )
-                )
-            return make_fake_stream(make_text_stream_chunks(["It's sunny in Paris!"]))
-
-        mock_llm.stream.side_effect = stream_side_effect
+    async def test_tool_round_then_final_answer(self, fake_llm):
+        fake_llm.script_stream(
+            make_tool_call_stream_chunks(
+                [
+                    {
+                        "id": "c1",
+                        "name": "get_weather",
+                        "args": {"location": "Paris"},
+                    }
+                ]
+            ),
+            make_text_stream_chunks(["It's sunny in Paris!"]),
+        )
 
         registry = ToolRegistry()
         registry.register(WeatherTool())
-        agent = Agent(name="weather-agent", llm=mock_llm, tool_registry=registry)
+        agent = Agent(name="weather-agent", llm=fake_llm, tool_registry=registry)
         ex = AgentExecutor(agent)
 
         events = [e async for e in ex.run_streaming("Weather in Paris?")]
         assert events[-1] == "It's sunny in Paris!"
-        assert call_count == 2
+        assert len(fake_llm.calls) == 2
 
     @pytest.mark.asyncio
-    async def test_max_iterations_reached(self, mock_llm):
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(
-            make_tool_call_stream_chunks(
-                [{"id": "c1", "name": "get_weather", "args": {"location": "Paris"}}]
-            )
+    async def test_max_iterations_reached(self, fake_llm):
+        looping_call = make_tool_call_stream_chunks(
+            [{"id": "c1", "name": "get_weather", "args": {"location": "Paris"}}]
         )
+        fake_llm.script_stream(looping_call, looping_call)
         registry = ToolRegistry()
         registry.register(WeatherTool())
-        agent = Agent(name="loopy", llm=mock_llm, tool_registry=registry)
+        agent = Agent(name="loopy", llm=fake_llm, tool_registry=registry)
         ex = AgentExecutor(agent, max_iterations=2)
 
         with pytest.raises(AgentMaxIterations, match="exceeded max iterations"):
@@ -90,15 +75,14 @@ class TestExecutorRunStreaming:
                 pass
 
     @pytest.mark.asyncio
-    async def test_repeated_bad_calls_raise_without_yielding_events(self, mock_llm):
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(
-            make_tool_call_stream_chunks(
-                [{"id": "c1", "name": "strict_weather", "args": {}}]
-            )
+    async def test_repeated_bad_calls_raise_without_yielding_events(self, fake_llm):
+        bad_call = make_tool_call_stream_chunks(
+            [{"id": "c1", "name": "strict_weather", "args": {}}]
         )
+        fake_llm.script_stream(bad_call, bad_call)
         registry = ToolRegistry()
         registry.register(StrictWeatherTool())
-        agent = Agent(name="stuck-streamer", llm=mock_llm, tool_registry=registry)
+        agent = Agent(name="stuck-streamer", llm=fake_llm, tool_registry=registry)
         ex = AgentExecutor(agent)
 
         events: list = []
@@ -110,13 +94,11 @@ class TestExecutorRunStreaming:
 
     @pytest.mark.asyncio
     async def test_blocking_output_guardrail_raises_without_yielding_text(
-        self, mock_llm
+        self, fake_llm
     ):
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(
-            make_text_stream_chunks(["secret ", "text"])
-        )
+        fake_llm.script_stream(make_text_stream_chunks(["secret ", "text"]))
         agent = Agent(
-            name="guarded", llm=mock_llm, guardrails=[BlockingOutputGuardrail()]
+            name="guarded", llm=fake_llm, guardrails=[BlockingOutputGuardrail()]
         )
         ex = AgentExecutor(agent)
         events: list = []
@@ -128,11 +110,9 @@ class TestExecutorRunStreaming:
         assert events == []
 
     @pytest.mark.asyncio
-    async def test_rewriting_output_guardrail_yields_the_rewritten_text(self, mock_llm):
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(
-            make_text_stream_chunks(["secret ", "text"])
-        )
-        agent = Agent(name="guarded", llm=mock_llm, guardrails=[RewritingGuardrail()])
+    async def test_rewriting_output_guardrail_yields_the_rewritten_text(self, fake_llm):
+        fake_llm.script_stream(make_text_stream_chunks(["secret ", "text"]))
+        agent = Agent(name="guarded", llm=fake_llm, guardrails=[RewritingGuardrail()])
         ex = AgentExecutor(agent)
 
         events = [e async for e in ex.run_streaming("Hi")]
@@ -141,14 +121,14 @@ class TestExecutorRunStreaming:
 
     @pytest.mark.asyncio
     async def test_invalid_response_schema_retry_yields_only_the_accepted_attempt(
-        self, mock_llm
+        self, fake_llm
     ):
         attempts = [
             make_text_stream_chunks(["not ", "json"]),
             make_text_stream_chunks(['{"value":', " 1}"]),
         ]
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(attempts.pop(0))
-        agent = Agent(name="structured", llm=mock_llm, response_schema=Answer)
+        fake_llm.script_stream(*attempts)
+        agent = Agent(name="structured", llm=fake_llm, response_schema=Answer)
         ex = AgentExecutor(agent)
 
         events = [e async for e in ex.run_streaming("Hi")]
@@ -156,7 +136,7 @@ class TestExecutorRunStreaming:
         assert events == ['{"value":', " 1}"]
 
     @pytest.mark.asyncio
-    async def test_tool_call_retry_drops_the_first_attempts_events(self, mock_llm):
+    async def test_tool_call_retry_drops_the_first_attempts_events(self, fake_llm):
         attempts = [
             [
                 *make_text_stream_chunks(["draft "])[:-1],
@@ -175,10 +155,10 @@ class TestExecutorRunStreaming:
             ),
             make_text_stream_chunks(["Sunny"]),
         ]
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(attempts.pop(0))
+        fake_llm.script_stream(*attempts)
         registry = ToolRegistry()
         registry.register(StrictWeatherTool())
-        agent = Agent(name="recovering", llm=mock_llm, tool_registry=registry)
+        agent = Agent(name="recovering", llm=fake_llm, tool_registry=registry)
         ex = AgentExecutor(agent)
 
         events = [e async for e in ex.run_streaming("Weather?")]
@@ -191,7 +171,7 @@ class TestExecutorRunStreaming:
 
     @pytest.mark.asyncio
     async def test_streamed_malformed_arguments_trigger_the_corrective_retry(
-        self, mock_llm
+        self, fake_llm
     ):
         runs: list[dict] = []
 
@@ -216,25 +196,19 @@ class TestExecutorRunStreaming:
             StreamChunk(delta="", finish_reason=FinishReason.TOOL_CALL),
         ]
         attempts = [broken, make_text_stream_chunks(["Done"])]
-        prompts: list = []
-
-        def stream(**kw):
-            prompts.append(list(kw["prompt"].messages))
-            return make_fake_stream(attempts.pop(0))
-
-        mock_llm.stream.side_effect = stream
+        fake_llm.script_stream(*attempts)
         registry = ToolRegistry()
         registry.register(_RecordingTool())
         ex = AgentExecutor(
-            Agent(name="recovering", llm=mock_llm, tool_registry=registry)
+            Agent(name="recovering", llm=fake_llm, tool_registry=registry)
         )
 
         events = [e async for e in ex.run_streaming("Go")]
 
         assert runs == []
         assert events[-1] == "Done"
-        assert len(prompts) == 2
+        assert len(fake_llm.calls) == 2
         assert any(
             isinstance(m, UserMessage) and "Invalid JSON arguments" in m.content
-            for m in prompts[1]
+            for m in fake_llm.calls[1].prompt.messages
         )
