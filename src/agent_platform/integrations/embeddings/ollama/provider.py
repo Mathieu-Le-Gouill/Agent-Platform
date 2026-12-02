@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Any
 
-from ollama import AsyncClient, Client
+from ollama import AsyncClient, Client, EmbedResponse
 
 from agent_platform.core.credentials import (
     ClientOptions,
@@ -12,7 +11,10 @@ from agent_platform.core.credentials import (
     resolve_timeout,
 )
 from agent_platform.integrations.credentials import OllamaCredentials
-from agent_platform.integrations.embeddings._base import NativeEmbeddingProvider
+from agent_platform.integrations.embeddings._base import (
+    EmbedResult,
+    NativeEmbeddingProvider,
+)
 from agent_platform.integrations.embeddings.ollama.config import OllamaEmbeddingConfig
 from agent_platform.utils.env import from_env
 
@@ -69,18 +71,24 @@ class OllamaEmbeddingProvider(NativeEmbeddingProvider[OllamaEmbeddingConfig]):
         params.update(config.extra_params)
         return params
 
+    def _result(self, response: EmbedResponse) -> EmbedResult:
+        return EmbedResult(
+            [list(vector) for vector in response.embeddings],
+            response.prompt_eval_count,
+        )
+
     def _embed_sync(
         self, texts: list[str], config: OllamaEmbeddingConfig
-    ) -> Sequence[list[float]]:
+    ) -> EmbedResult:
         client = self._sync_client(config)
         response = client.embed(model=config.model, input=texts, **self._params(config))
-        return [list(vector) for vector in response.embeddings]
+        return self._result(response)
 
     async def _embed_async(
         self, texts: list[str], config: OllamaEmbeddingConfig
-    ) -> Sequence[list[float]]:
+    ) -> EmbedResult:
         client = self._client(config)
         response = await client.embed(
             model=config.model, input=texts, **self._params(config)
         )
-        return [list(vector) for vector in response.embeddings]
+        return self._result(response)

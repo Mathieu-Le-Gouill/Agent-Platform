@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import json
 import logging
 from dataclasses import dataclass
@@ -308,6 +309,19 @@ class TestCurrentSpan:
 
         assert isinstance(span, NoOpSpan)
         assert span.trace_id is None
+
+    def test_a_span_closed_from_another_context_ends_and_unwinds(self, exported):
+        # The event loop's finalizer closes an abandoned async generator in a
+        # task of its own, so the block exits in a copy of the opening context.
+        opening = contextvars.copy_context()
+        block = observe(PipelineRun(name="p"))
+        opening.run(block.__enter__)
+        closing = opening.copy()
+
+        closing.run(block.__exit__, None, None, None)
+
+        assert isinstance(closing.run(current_span), NoOpSpan)
+        assert exported.get("pipeline") is not None
 
 
 class TestWithoutKeys:

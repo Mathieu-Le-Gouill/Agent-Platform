@@ -138,12 +138,28 @@ _Avoid_: Request id, dedup key
 What a Conversation keeps after a failed turn: the completed Tool Calls and their results, without the unanswered request.
 
 **Conversation Record**:
-What a Conversation saves after each turn, failed ones included: its history and its cumulative token usage, from which a restarted process resumes it.
+What a Conversation saves after each turn, failed ones included: its history and its cumulative Usage, from which a restarted process resumes it.
 _Avoid_: Session, snapshot, Checkpoint (reserved for Workflow Runs)
 
 **Format Version**:
 The number a saved record carries to say which shape its content has, so a newer release can still read older records and an older one refuses newer records instead of misreading them.
 _Avoid_: Schema version, revision
+
+**Usage**:
+What model, embedding and tool calls consumed: billed tokens (cached input and reasoning included), model responses (requests), Tool Calls, and the input tokens of embedding calls, counted apart from the model's. Its cost is the money estimate of those tokens, priced with the model each call requested.
+_Avoid_: Cost (reserved for money), consumption, quota
+
+**Usage Limit**:
+An opt-in cap on one kind of Usage within a Usage Scope; passing it stops the work with `UsageLimitExceeded`. A soft cap: the response that crosses a token or cost limit is already billed.
+_Avoid_: Quota, rate limit (a calls-per-second throttle), budget (for a single cap)
+
+**Usage Scope**:
+The extent Usage is counted over: one execution of the Think-Act Loop (the `"run"` scope, one `AgentExecutor.run*` call, not a Workflow Run), a Conversation, or a Budget. Every call made inside a scope counts toward it, at any depth.
+_Avoid_: Context, session
+
+**Budget**:
+A Usage Scope a host opens around any code (`usage_budget()`), such as a whole Workflow Run or an eval run. Budgets nest.
+_Avoid_: Quota, allowance
 
 ## Workflows
 
@@ -172,7 +188,7 @@ One execution of a Workflow, identified by a run id that must be unique.
 _Avoid_: Execution, job, instance
 
 **Checkpoint**:
-The saved record of a Run after a Node, naming the next Node, the State and the steps taken so far, from which the Run can resume.
+The saved record of a Run after a Node, naming the next Node, the State, the steps taken so far and the Run's Usage, from which the Run can resume.
 _Avoid_: Snapshot, save point
 
 ## Evals

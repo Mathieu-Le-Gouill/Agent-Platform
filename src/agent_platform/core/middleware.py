@@ -27,10 +27,13 @@ class MiddlewarePipeline(Generic[CtxT, ResultT]):
             if short_circuit is not None:
                 return short_circuit  # skips operation() and every after()
 
-        result = await operation(ctx)
+        return await self.after(ctx, await operation(ctx))
 
+    async def after(self, ctx: CtxT, result: ResultT) -> ResultT:
+        """Run every `after` hook on `result`, as `run()` does once its operation
+        returns. Public for a result that reached the caller another way, such
+        as a billed reply carried by an exception."""
         # reverse order so the first middleware wraps outermost (onion/decorator model)
         for middleware in reversed(self._middlewares):
             result = await middleware.after(ctx, result)
-
         return result

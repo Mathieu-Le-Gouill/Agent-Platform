@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import logging
 from abc import abstractmethod
-from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import AbstractContextManager
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
+from contextlib import AbstractContextManager, aclosing
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 
@@ -17,6 +17,7 @@ from agent_platform.core.credentials import (
 )
 from agent_platform.core.errors import ConfigError, PlatformError, ProviderError
 from agent_platform.core.interfaces.llm.base import BaseLLMProvider, GenerationConfigT
+from agent_platform.core.interfaces.llm.batch import BatchResult
 from agent_platform.core.interfaces.llm.config import GenerationConfig
 from agent_platform.core.interfaces.llm.errors import (
     LLMContextWindowError,
@@ -29,6 +30,12 @@ from agent_platform.core.retry import retry_async, retry_sync
 from agent_platform.core.schemas.enums import FinishReason
 from agent_platform.core.schemas.message import Prompt
 from agent_platform.core.schemas.token import TokenUsage
+from agent_platform.core.usage import (
+    UsageLimitExceeded,
+    check_before_request,
+    record_batch_usage,
+    record_llm_usage,
+)
 from agent_platform.integrations.sdk_errors import is_transient_status
 
 if TYPE_CHECKING:
@@ -57,6 +64,11 @@ SyncClientT = TypeVar("SyncClientT")
 # shared by `_invoke_sync`/`_invoke_async` (same shape either way, only one
 # is awaited) and consumed by `_from_native`.
 ResponseT = TypeVar("ResponseT")
+
+
+def record_batch_results(results: Sequence[BatchResult]) -> None:
+    """Count a fetched batch's responses toward the bound usage scopes."""
+    record_batch_usage([r.response for r in results if r.response is not None])
 
 
 class NativeLLMProvider(
@@ -213,13 +225,16 @@ class NativeLLMProvider(
 
         The last chunk is the only one that carries usage: callers add up the
         usage of every chunk, so the call's total must reach them exactly once.
-        It likewise alone carries `model`, the one the vendor served.
+        It always carries one, zero when the vendor reported none, so the
+        response still counts as a request toward usage limits. It likewise
+        alone carries `model`, the one the vendor served.
         """
-        cls._record_usage(call, usage or TokenUsage.zero())
+        final_usage = usage or TokenUsage.zero()
+        cls._record_usage(call, final_usage)
         call.finish_reasons = (finish_reason.value,)
         call.response_model = model
         return StreamChunk(
-            delta="", finish_reason=finish_reason, usage=usage, model=model
+            delta="", finish_reason=finish_reason, usage=final_usage, model=model
         )
 
     @classmethod
@@ -275,15 +290,19 @@ class NativeLLMProvider(
         tools: Sequence[ToolSpec] | None = None,
     ) -> LLMResponse:
         resolved = self._resolve(config)
+        model = self._model_name(resolved)
+        check_before_request(model)
 
         def attempt() -> LLMResponse:
             return self._attempt_sync(prompt, resolved, tools)
 
         try:
-            return retry_sync(attempt, max_attempts=self._max_attempts(resolved))
+            response = retry_sync(attempt, max_attempts=self._max_attempts(resolved))
         except Exception as exc:
             self._log_failure(exc)
             raise
+        record_llm_usage(response.usage, model=model, response=response)
+        return response
 
     async def agenerate(
         self,
@@ -292,15 +311,21 @@ class NativeLLMProvider(
         tools: Sequence[ToolSpec] | None = None,
     ) -> LLMResponse:
         resolved = self._resolve(config)
+        model = self._model_name(resolved)
+        check_before_request(model)
 
         async def attempt() -> LLMResponse:
             return await self._attempt_async(prompt, resolved, tools)
 
         try:
-            return await retry_async(attempt, max_attempts=self._max_attempts(resolved))
+            response = await retry_async(
+                attempt, max_attempts=self._max_attempts(resolved)
+            )
         except Exception as exc:
             self._log_failure(exc)
             raise
+        record_llm_usage(response.usage, model=model, response=response)
+        return response
 
     def _log_failure(self, exc: Exception) -> None:
         # One line, no traceback: the error travels up with its cause, and the
@@ -430,13 +455,56 @@ class NativeLLMProvider(
         """Stream the response; see `integrations/README.md` for the errors it raises."""
         # A client disconnect cancels the task: `asyncio.CancelledError` is a
         # `BaseException`, so it passes through untranslated.
+        model = self._model_name(self._resolve(config))
+        check_before_request(model)
         try:
-            async for chunk in self._stream(prompt, config, tools):
-                yield chunk
+            # `aclosing`: closing this stream early closes the vendor stream at
+            # once, in this context, so it records what was billed so far.
+            # Every `_stream` is an async generator, so it has `aclose`.
+            vendor_stream = cast(
+                "AsyncGenerator[StreamChunk, None]", self._stream(prompt, config, tools)
+            )
+            async with aclosing(vendor_stream) as chunks:
+                async for chunk in chunks:
+                    if chunk.usage is None:
+                        yield chunk
+                        continue
+                    # The usage chunk ends the stream: record it before the
+                    # caller can stop reading, and raise a passed limit only
+                    # once the caller has the whole response.
+                    exceeded: UsageLimitExceeded | None = None
+                    try:
+                        record_llm_usage(chunk.usage, model=model)
+                    except UsageLimitExceeded as exc:
+                        exceeded = exc
+                    yield chunk
+                    if exceeded is not None:
+                        raise exceeded
         except PlatformError:
             raise
         except Exception as exc:
             raise self._translate(exc) from exc
+
+    def _record_unfinished_stream(
+        self, usage: TokenUsage | None, config: GenerationConfigT
+    ) -> None:
+        """Record the usage a vendor reported before its stream stopped early.
+
+        For a stream closed, cancelled or failed before its last chunk: the
+        tokens reported so far are billed. Never raises, since it runs while
+        another exception, or the generator's close, is already in flight.
+        """
+        if usage is None:
+            return
+        try:
+            record_llm_usage(usage, model=self._model_name(config))
+        except UsageLimitExceeded as exc:
+            # Recorded all the same; the next request is refused.
+            _logger.info(
+                "An unfinished %s stream passed a usage limit: %s",
+                self._provider_name,
+                exc,
+            )
 
     @abstractmethod
     def _stream(

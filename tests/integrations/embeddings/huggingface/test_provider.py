@@ -165,6 +165,7 @@ class TestHuggingFaceEmbedDocumentHosted:
         assert len(response) == 2
         assert response.embeddings[0].id == uid1
         assert response.embeddings[0].to_list() == [0.1, 0.2]
+        assert response.input_tokens is None
         args, _ = mock_client.feature_extraction.call_args
         assert args[0] == ["hello", "world"]
 

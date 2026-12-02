@@ -15,6 +15,7 @@ from mistralai.models.mistralerror import MistralError
 from ollama import ResponseError
 from pydantic import SecretStr
 
+from agent_platform.core.cost import ModelPricing, StaticPricingTable
 from agent_platform.core.credentials import ClientOptions, Credentials
 from agent_platform.core.errors import ConfigError, ProviderError
 from agent_platform.core.interfaces.llm.config import GenerationConfig
@@ -28,6 +29,12 @@ from agent_platform.core.observability.observations import LLMCall
 from agent_platform.core.schemas.enums import FinishReason
 from agent_platform.core.schemas.message import Prompt, UserMessage
 from agent_platform.core.schemas.token import TokenUsage
+from agent_platform.core.usage import (
+    UnpricedModelError,
+    UsageLimitExceeded,
+    UsageLimits,
+    usage_budget,
+)
 from agent_platform.integrations.credentials import (
     AnthropicCredentials,
     GoogleCredentials,
@@ -49,6 +56,7 @@ from agent_platform.integrations.sdk_errors import (
 from tests.helpers import make_fake_llm_response
 
 _BASE_LOGGER = "agent_platform.integrations.llm._base"
+_PROMPT = Prompt(messages=[UserMessage(content="Hi")])
 
 
 class VendorBadRequest(Exception):
@@ -231,6 +239,117 @@ class TestAgenerate:
 
         (span,) = recorded_spans.get_finished_spans()
         assert isinstance(span.error, VendorBadRequest)
+
+
+class FakeUsageStreamingProvider(FakeProvider):
+    """A provider whose stream yields one text chunk, then its usage chunk."""
+
+    async def _stream(self, prompt, config=None, tools=None):
+        resolved = self._resolve(config)
+        with self._observe(resolved) as call:
+            self.vendor_calls += 1
+            yield StreamChunk(delta="answer")
+            yield self._end_stream(
+                call,
+                TokenUsage(input_tokens=10, output_tokens=5),
+                FinishReason.STOP,
+                resolved.model,
+            )
+
+
+class TestUsageRecording:
+    async def test_retries_inside_one_call_count_one_request(self, no_retry_sleep):
+        provider = FakeProvider([ConnectionError("blip")])
+
+        with usage_budget() as budget:
+            await provider.agenerate(_PROMPT)
+
+        assert provider.vendor_calls == 2
+        assert budget.usage.requests == 1
+        assert budget.usage.tokens == TokenUsage(input_tokens=10, output_tokens=5)
+
+    def test_a_sync_call_is_recorded(self):
+        provider = FakeProvider([])
+
+        with usage_budget() as budget:
+            provider.generate(_PROMPT)
+
+        assert budget.usage.requests == 1
+
+    @pytest.mark.parametrize("method", ["generate", "agenerate", "stream"])
+    async def test_a_refused_request_never_reaches_the_vendor(self, method):
+        provider = FakeUsageStreamingProvider([])
+
+        with usage_budget(UsageLimits(request_limit=0)):
+            with pytest.raises(UsageLimitExceeded):
+                if method == "generate":
+                    provider.generate(_PROMPT)
+                elif method == "agenerate":
+                    await provider.agenerate(_PROMPT)
+                else:
+                    async for _ in provider.stream(_PROMPT):
+                        pass
+
+        assert provider.vendor_calls == 0
+
+    async def test_the_response_past_a_limit_is_raised_with_it(self):
+        provider = FakeProvider([])
+
+        with usage_budget(UsageLimits(total_tokens_limit=1)):
+            with pytest.raises(UsageLimitExceeded) as caught:
+                await provider.agenerate(_PROMPT)
+
+        assert caught.value.last_response.message.text == "ok"
+
+    async def test_a_stream_past_a_limit_raises_after_its_last_chunk(self):
+        provider = FakeUsageStreamingProvider([])
+        received: list[StreamChunk] = []
+
+        with usage_budget(UsageLimits(total_tokens_limit=1)) as budget:
+            with pytest.raises(UsageLimitExceeded):
+                async for chunk in provider.stream(_PROMPT):
+                    received.append(chunk)
+
+        assert [c.delta for c in received] == ["answer", ""]
+        assert received[-1].usage == TokenUsage(input_tokens=10, output_tokens=5)
+        assert budget.usage.requests == 1
+
+
+async def _call(provider: FakeProvider, method: str) -> None:
+    if method == "generate":
+        provider.generate(_PROMPT)
+    elif method == "agenerate":
+        await provider.agenerate(_PROMPT)
+    else:
+        async for _ in provider.stream(_PROMPT):
+            pass
+
+
+class TestCostRecording:
+    @pytest.mark.parametrize("method", ["generate", "agenerate", "stream"])
+    async def test_a_call_is_priced_with_the_model_it_requested(self, method):
+        # The fake answers as "test-model"; only the requested id is priced.
+        pricing = StaticPricingTable(
+            {"fake-model": ModelPricing(input_per_1k=1.0, output_per_1k=2.0)}
+        )
+        provider = FakeUsageStreamingProvider([])
+
+        with usage_budget(cost_estimator=pricing) as budget:
+            await _call(provider, method)
+
+        assert budget.usage.cost == pytest.approx(10 / 1000 + 5 * 2 / 1000)
+
+    @pytest.mark.parametrize("method", ["generate", "agenerate", "stream"])
+    async def test_an_unpriced_model_never_reaches_the_vendor(self, method):
+        provider = FakeUsageStreamingProvider([])
+
+        with usage_budget(
+            UsageLimits(cost_limit=1.0), cost_estimator=StaticPricingTable({})
+        ):
+            with pytest.raises(UnpricedModelError, match="'fake-model'"):
+                await _call(provider, method)
+
+        assert provider.vendor_calls == 0
 
 
 class TestGenerate:

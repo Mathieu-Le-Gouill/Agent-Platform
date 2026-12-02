@@ -23,6 +23,7 @@ from agent_platform.core.schemas.message import (
     UserMessage,
 )
 from agent_platform.core.schemas.token import TokenUsage
+from agent_platform.core.schemas.usage import Usage
 from agent_platform.integrations.persistence import SQLiteCheckpointer
 
 
@@ -45,7 +46,7 @@ def _record(text="Hi", input_tokens=10):
             ),
             UserMessage(content=text),
         ],
-        usage=TokenUsage(input_tokens=input_tokens, output_tokens=5),
+        usage=Usage(tokens=TokenUsage(input_tokens=input_tokens, output_tokens=5)),
     )
 
 
@@ -77,14 +78,18 @@ class TestSaveLoadDelete:
         loaded = await store.load("conv-1")
         assert loaded is not None
         assert loaded.messages[-1].text == "second"
-        assert loaded.usage.input_tokens == 2
+        assert loaded.usage.tokens.input_tokens == 2
         assert len(_rows(db_path)) == 1
 
     async def test_row_carries_the_format_version_and_a_utc_update_time(self, db_path):
         await _store(db_path).save("conv-1", _record())
 
         ((namespace, key, format_version, updated_at),) = _rows(db_path)
-        assert (namespace, key, format_version) == ("conversations", "conv-1", 1)
+        assert (namespace, key, format_version) == (
+            "conversations",
+            "conv-1",
+            ConversationRecord.FORMAT_VERSION,
+        )
         assert datetime.fromisoformat(updated_at).utcoffset() == timedelta(0)
 
     async def test_delete_removes_the_record(self, db_path):

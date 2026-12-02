@@ -128,6 +128,7 @@ DALL-E, OpenAI Whisper and Deepgram default to a 300 s timeout when none is conf
 - On every call (`generate`, `agenerate`, `stream`, batch submit), any config, including the base `GenerationConfig`, is resolved into the provider's config class: bound model, then options, then the fields the call config sets explicitly to a non-`None` value. From a config of another provider class, only the base fields are read. An empty model on both sides raises `ConfigError`.
 - `reasoning_effort` and `parallel_tool_calls` are generic fields on `GenerationConfig`. Each adapter maps them to its native control, or logs a warning and skips the field when it has none. A provider-specific field in the resolved config wins over the generic one.
 - Strict JSON schema is always requested; the schema name comes from the schema's `title`.
+- Every billed token reaches `TokenUsage`, the same way for responses and streams. `input_tokens` includes cached input (`cache_read_tokens`/`cache_write_tokens` are a breakdown of it), and `output_tokens` includes reasoning (`reasoning_tokens` is a breakdown of it). Vendors split these differently: Anthropic leaves cache reads and writes out of `input_tokens`, and Gemini reports thinking (`thoughts_token_count`) and built-in tool prompts (`tool_use_prompt_token_count`) apart from its main counts. Each provider's `usage_from_*` mapper adds them back in.
 
 ## Current Domains
 
@@ -176,6 +177,7 @@ Steps:
 6. Use `asyncio.to_thread()` for blocking library calls
 7. Translate all failures to `ProviderError` from `core/errors.py`
 8. Register the class in the domain's `_PROVIDERS` map and add its `<domain>-<provider>` extra (see Integration Conventions)
+9. An `llm` provider built on `NativeLLMProvider` reports usage to usage limits for free. If its `_stream` can stop after the vendor has reported some usage, wrap the body in `try`/`finally` and call `_record_unfinished_stream(usage, resolved_config)` when the stream did not finish, as the Anthropic and Google providers do. A provider that extends `BaseLLMProvider` directly must call `core.usage.check_before_request(model)` before each call and `record_llm_usage(usage, model=model)` after each response, with the model the request names, or its calls go uncounted (and are refused as unpriced under a `cost_limit`). A batch provider's `fetch_batch_results` calls `_base.py::record_batch_results(results)` before returning. An `embeddings` provider built on `NativeEmbeddingProvider` returns an `EmbedResult` from `_embed_sync`/`_embed_async`: the vectors plus the input tokens the vendor billed, or `None` when the vendor reports none (Google's Gemini API, Hugging Face); the base records them and fills `EmbeddingResponse.input_tokens`.
 
 ### Add a new domain
 

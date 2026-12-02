@@ -63,6 +63,7 @@ from agent_platform.core.schemas.message import (
 from agent_platform.core.schemas.score import Score, ScoreKind
 from agent_platform.core.schemas.span import SampleSpan, TimeSpan
 from agent_platform.core.schemas.token import TokenUsage
+from agent_platform.core.schemas.usage import Usage
 from agent_platform.core.schemas.vector import SparseVector
 from agent_platform.core.schemas.web_search import WebSearchQuery, WebSearchResult
 
@@ -91,6 +92,7 @@ __all__ = [
     "Score",
     "ScoreKind",
     "TokenUsage",
+    "Usage",
     "TimeSpan",
     "SampleSpan",
     "Cluster",

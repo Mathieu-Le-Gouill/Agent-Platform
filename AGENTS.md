@@ -155,6 +155,17 @@ a version change is deliberate: `uv lock --upgrade-package <name>` (or
   subclass); a `Tool` wrapping it must catch and re-raise as `ToolError`
   (use `agents/tools/safe_execution.py::safe_call()`); the agent loop must surface
   failures as `AgentError`.
+- **One exception:** `core/usage.py::UsageLimitExceeded` crosses every
+  layer unchanged, so a host catches one type wherever a usage limit was hit.
+  Any handler that catches broadly (`except Exception`) in a path that can
+  run a model call or a tool must re-raise it first, next to
+  `asyncio.CancelledError`. Four handlers deliberately stop it, each
+  documented at the site: `EvalRunner` records a limit of a case's own
+  scopes as a failed case, `ConversationAgent._truncate_history` keeps the
+  history untrimmed, `NativeLLMProvider._record_unfinished_stream` logs
+  it while the stream's own error or close is already in flight, and
+  `Agent._checked_limited_reply` logs a second limit an output guardrail
+  hits while checking the reply that crossed the first, which is re-raised.
 - New error cases extend the existing local hierarchy for that layer
   (`core/errors.py`, `agents/errors.py`, `agents/tools/errors.py`) rather
   than introducing a new exception type or raising bare/generic exceptions.

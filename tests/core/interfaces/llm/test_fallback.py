@@ -4,19 +4,26 @@ import httpx
 import openai
 import pytest
 
-from agent_platform.core.errors import ProviderError
+from agent_platform.core.errors import PlatformError, ProviderError
 from agent_platform.core.interfaces.llm.fallback import (
     FallbackEntry,
     FallbackLLMProvider,
 )
 from agent_platform.core.resilience import CircuitState, RateLimiter
 from agent_platform.core.schemas.message import Prompt
+from agent_platform.core.usage import (
+    UnpricedModelError,
+    Usage,
+    UsageLimitExceeded,
+    usage_budget,
+)
 from agent_platform.integrations.llm.openai.provider import OpenAILLM
 from tests.helpers import (
     make_fake_llm_response,
     make_fake_stream,
     make_text_stream_chunks,
 )
+from tests.helpers.usage import ScriptedLLM, usage_response
 
 
 def _mock_provider() -> MagicMock:
@@ -35,6 +42,84 @@ class TestConstruction:
     def test_requires_at_least_one_entry(self):
         with pytest.raises(ValueError, match="at least one entry"):
             FallbackLLMProvider([])
+
+
+@pytest.fixture(params=["usage_limit", "unpriced_model"])
+def caller_error(request) -> PlatformError:
+    """An error the caller owns: another entry would hit it too."""
+    if request.param == "usage_limit":
+        return UsageLimitExceeded(
+            "limit", scope="run", limit_name="request_limit", limit=1, usage=Usage()
+        )
+    return UnpricedModelError("model-a", "run")
+
+
+class TestUsageThroughTheChain:
+    async def test_only_the_entry_that_answered_is_counted_once(self, prompt):
+        primary = ScriptedLLM([ConnectionError("down")])
+        secondary = ScriptedLLM([usage_response("from secondary")])
+        chain = FallbackLLMProvider(
+            [
+                FallbackEntry(provider=primary, model="model-a"),
+                FallbackEntry(provider=secondary, model="model-b"),
+            ]
+        )
+
+        with usage_budget() as budget:
+            response = await chain.agenerate(prompt)
+
+        assert response.message.text == "from secondary"
+        assert budget.usage.requests == 1
+        assert budget.usage.tokens.total_tokens == 15
+
+
+class TestCallerErrorIsNotFallenThrough:
+    def _chain(self, primary, secondary) -> FallbackLLMProvider:
+        return FallbackLLMProvider(
+            [
+                FallbackEntry(provider=primary, model="model-a"),
+                FallbackEntry(provider=secondary, model="model-b"),
+            ]
+        )
+
+    def test_generate(self, prompt, caller_error):
+        primary, secondary = _mock_provider(), _mock_provider()
+        error = caller_error
+        primary.generate.side_effect = error
+
+        with pytest.raises(PlatformError) as caught:
+            self._chain(primary, secondary).generate(prompt)
+
+        assert caught.value is error
+        secondary.generate.assert_not_called()
+
+    async def test_agenerate(self, prompt, caller_error):
+        primary, secondary = _mock_provider(), _mock_provider()
+        error = caller_error
+        primary.agenerate.side_effect = error
+
+        with pytest.raises(PlatformError) as caught:
+            await self._chain(primary, secondary).agenerate(prompt)
+
+        assert caught.value is error
+        secondary.agenerate.assert_not_called()
+
+    async def test_stream(self, prompt, caller_error):
+        primary, secondary = _mock_provider(), _mock_provider()
+        error = caller_error
+
+        async def refused(*args, **kwargs):
+            raise error
+            yield
+
+        primary.stream.side_effect = refused
+
+        with pytest.raises(PlatformError) as caught:
+            async for _ in self._chain(primary, secondary).stream(prompt):
+                pass
+
+        assert caught.value is error
+        secondary.stream.assert_not_called()
 
 
 class TestAgenerate:
@@ -206,6 +291,59 @@ class TestCircuitCounting:
             assert [c.delta for c in chunks if c.delta] == ["ok"]
 
         assert chain._circuits[0].state is expected_state
+
+
+class TestUsageLimitLeavesTheCircuitAlone:
+    """A crossed limit is the caller's budget, neither a success nor a failure:
+    the failures counted before it still count after it."""
+
+    @staticmethod
+    def _limit() -> UsageLimitExceeded:
+        return UsageLimitExceeded(
+            "limit",
+            scope="run",
+            limit_name="total_tokens_limit",
+            limit=1,
+            usage=Usage(),
+        )
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_failures_before_a_limit_still_count(self, prompt, streaming):
+        outcomes: list[Exception] = [
+            *[ProviderError("down", retryable=True)] * 4,
+            self._limit(),
+            ProviderError("down", retryable=True),
+        ]
+        primary = _mock_provider()
+        primary.agenerate.side_effect = outcomes
+
+        async def _stream(*args, **kwargs):
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, UsageLimitExceeded):
+                # The limit is crossed on the last chunk, after output was sent.
+                yield make_text_stream_chunks(["paid"])[0]
+            raise outcome
+
+        primary.stream.side_effect = _stream
+        chain = FallbackLLMProvider([FallbackEntry(provider=primary, model="m")])
+
+        async def call() -> None:
+            if streaming:
+                async for _ in chain.stream(prompt):
+                    pass
+            else:
+                await chain.agenerate(prompt)
+
+        for _ in range(4):
+            with pytest.raises(ProviderError):
+                await call()
+        with pytest.raises(UsageLimitExceeded):
+            await call()
+        assert chain._circuits[0].state is CircuitState.CLOSED
+
+        with pytest.raises(ProviderError):
+            await call()
+        assert chain._circuits[0].state is CircuitState.OPEN
 
 
 class TestStreamedVendorErrors:

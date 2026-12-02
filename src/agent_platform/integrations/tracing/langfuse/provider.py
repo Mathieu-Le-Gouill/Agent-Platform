@@ -137,13 +137,17 @@ class LangfuseTracer(BaseTracer):
             name=name, as_type=as_type, **fields
         ) as observation:
             span = LangfuseSpan(observation, as_type, fields.get("usage_details"))
-            token = _current.set(span)
+            enclosing = _current.get()
+            _current.set(span)
             try:
                 yield span
             except Exception as exc:
                 failure = exc
             finally:
-                _current.reset(token)
+                # Not `reset(token)`: the event loop's finalizer closes an
+                # abandoned async generator in a context of its own, where
+                # the token is invalid.
+                _current.set(enclosing)
         if failure is not None:
             raise failure
 

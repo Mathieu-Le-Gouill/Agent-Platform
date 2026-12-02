@@ -41,6 +41,7 @@ __all__ = [
     "from_native_response",
     "to_native_config",
     "to_native_contents",
+    "usage_from_native",
 ]
 
 logger = logging.getLogger(__name__)
@@ -181,6 +182,28 @@ def to_native_config(
     return types.GenerateContentConfig(**kwargs)
 
 
+def usage_from_native(
+    usage: types.GenerateContentResponseUsageMetadata | None,
+) -> TokenUsage:
+    """Read Gemini usage metadata; `None` reads as zero.
+
+    Gemini reports thinking (`thoughts_token_count`, billed as output) and the
+    prompt of built-in tool calls (`tool_use_prompt_token_count`, billed as
+    input) apart from the candidate and prompt counts, so both are added.
+    `prompt_token_count` already includes cached content.
+    """
+    if usage is None:
+        return TokenUsage()
+    thoughts = usage.thoughts_token_count or 0
+    return TokenUsage(
+        input_tokens=(usage.prompt_token_count or 0)
+        + (usage.tool_use_prompt_token_count or 0),
+        output_tokens=(usage.candidates_token_count or 0) + thoughts,
+        reasoning_tokens=thoughts,
+        cache_read_tokens=usage.cached_content_token_count or 0,
+    )
+
+
 def from_native_response(
     response: types.GenerateContentResponse, model: str
 ) -> LLMResponse:
@@ -200,14 +223,9 @@ def from_native_response(
         if part.function_call
     ]
 
-    usage = response.usage_metadata
-
     return LLMResponse(
         message=AssistantMessage(content="".join(text_parts), tool_calls=tool_calls),
-        usage=TokenUsage(
-            input_tokens=(usage.prompt_token_count or 0) if usage else 0,
-            output_tokens=(usage.candidates_token_count or 0) if usage else 0,
-        ),
+        usage=usage_from_native(response.usage_metadata),
         model=response.model_version or model,
         finish_reason=to_finish_reason(candidate.finish_reason if candidate else None),
         response_id=response.response_id,

@@ -18,6 +18,7 @@ from agent_platform.core.schemas import model_schema
 from agent_platform.core.schemas.enums import FinishReason
 from agent_platform.core.schemas.message import Prompt, UserMessage
 from agent_platform.core.schemas.token import TokenUsage
+from agent_platform.core.usage import usage_budget
 from agent_platform.integrations.credentials import OpenAICredentials
 from agent_platform.integrations.llm.openai.config import OpenAIGenerationConfig
 from agent_platform.integrations.llm.openai.provider import OpenAILLM
@@ -588,8 +589,11 @@ class TestOpenAILLMBatch:
         )
 
         provider = OpenAILLM(_creds())
-        results = await provider.fetch_batch_results("batch_1")
+        with usage_budget() as budget:
+            results = await provider.fetch_batch_results("batch_1")
 
+        assert budget.usage.requests == 1
+        assert budget.usage.tokens.total_tokens == 2
         assert results[0].custom_id == "r1"
         assert results[0].response is not None
         assert results[0].response.message.content == "hi"

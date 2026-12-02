@@ -5,6 +5,7 @@ from typing import Any, TypeVar
 
 from agent_platform.agents.tools.errors import ToolError
 from agent_platform.core.errors import PlatformError
+from agent_platform.core.usage import UsageLimitExceeded
 
 ResultT = TypeVar("ResultT")
 
@@ -15,7 +16,7 @@ async def safe_call(
 ) -> ResultT:
     try:
         return await coro
-    except ToolError:
+    except (ToolError, UsageLimitExceeded):
         raise
     except Exception as exc:
         raise _wrap(exc, error_message) from exc
@@ -28,7 +29,7 @@ async def safe_stream(
     try:
         async for item in agen:
             yield item
-    except ToolError:
+    except (ToolError, UsageLimitExceeded):
         raise
     except Exception as exc:
         raise _wrap(exc, error_message) from exc
