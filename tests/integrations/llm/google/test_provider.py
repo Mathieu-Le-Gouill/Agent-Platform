@@ -67,6 +67,7 @@ def _response(
     prompt_tokens=None,
     candidates_tokens=None,
     finish_reason="STOP",
+    model_version=None,
     thoughts_tokens=None,
 ):
     usage = (
@@ -86,6 +87,7 @@ def _response(
         ],
         usage_metadata=usage,
         response_id="resp-1",
+        model_version=model_version,
     )
 
 
@@ -341,6 +343,17 @@ class TestToNativeConfig:
 
 
 class TestFromNativeResponse:
+    def test_model_is_the_one_the_vendor_served(self):
+        response = _response([_part(text="Hi")], model_version="gemini-2.5-flash-002")
+        result = _from_native_response(response, "gemini-2.5-flash")
+        assert result.model == "gemini-2.5-flash-002"
+
+    @pytest.mark.parametrize("served", [None, ""])
+    def test_model_falls_back_to_requested_without_a_served_id(self, served):
+        response = _response([_part(text="Hi")], model_version=served)
+        result = _from_native_response(response, "gemini-2.5-flash")
+        assert result.model == "gemini-2.5-flash"
+
     def test_thought_parts_are_not_part_of_the_answer(self):
         response = _response(
             [_part(text="Reasoning summary", thought=True), _part(text="Answer")]
@@ -478,6 +491,36 @@ class TestGoogleLLMGenerate:
 
 
 class TestGoogleLLMStream:
+    async def _stream_models(self, mocker, served: list[str | None]):
+        mock_client_cls = mocker.patch(
+            "agent_platform.integrations.llm.google.provider.genai.Client"
+        )
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        chunks = [
+            _response([_part(text="x")], model_version=m, finish_reason=None)
+            for m in served
+        ]
+
+        async def _gen():
+            for chunk in chunks:
+                yield chunk
+
+        mock_client.aio.models.generate_content_stream = AsyncMock(return_value=_gen())
+        provider = GoogleLLM(_creds(), model="gemini-2.5-flash")
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+        return [c.model async for c in provider.stream(prompt)]
+
+    async def test_the_final_chunk_alone_carries_the_first_served_model(self, mocker):
+        models = await self._stream_models(mocker, [None, "gemini-2.5-flash-002", "x"])
+
+        assert models == [None, None, None, "gemini-2.5-flash-002"]
+
+    async def test_the_final_chunk_falls_back_to_the_requested_model(self, mocker):
+        models = await self._stream_models(mocker, [None, ""])
+
+        assert models == [None, None, "gemini-2.5-flash"]
+
     async def test_stream_yields_text_and_usage(self, mocker):
         mock_client_cls = mocker.patch(
             "agent_platform.integrations.llm.google.provider.genai.Client"

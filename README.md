@@ -57,6 +57,7 @@ src/agent_platform/
 | Image Generation | DALL-E, Stable Diffusion |
 | Classification | Transformers (zero-shot) |
 | Moderation | OpenAI, Local |
+| Web Search | Tavily |
 | Dataset | HuggingFace |
 | MCP | stdio client |
 | Tracing | Langfuse |

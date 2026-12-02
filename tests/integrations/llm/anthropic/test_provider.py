@@ -68,9 +68,11 @@ def _response(
     output_tokens: int = 0,
     stop_reason: str | None = "end_turn",
     id: str = "msg-1",
+    model: str | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         id=id,
+        model=model,
         content=content,
         usage=SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens),
         stop_reason=stop_reason,
@@ -484,6 +486,17 @@ class TestToNativeParams:
 
 
 class TestFromNative:
+    def test_model_is_the_one_the_vendor_served(self):
+        response = _response([_text_block("Hi")], model="claude-sonnet-4-6-20260101")
+        result = _from_native_response(response, model="claude-sonnet-4-6")
+        assert result.model == "claude-sonnet-4-6-20260101"
+
+    @pytest.mark.parametrize("served", [None, ""])
+    def test_model_falls_back_to_requested_without_a_served_id(self, served):
+        response = _response([_text_block("Hi")], model=served)
+        result = _from_native_response(response, model="claude-sonnet-4-6")
+        assert result.model == "claude-sonnet-4-6"
+
     def test_simple_message(self):
         response = _response(
             [_text_block("Hello world")], input_tokens=1, output_tokens=2
@@ -806,6 +819,46 @@ class TestAnthropicLLMGenerate:
 
 
 class TestAnthropicLLMStream:
+    async def _stream_models(self, mocker, served: str | None):
+        mock_anthropic = mocker.patch(
+            "agent_platform.integrations.llm.anthropic.provider.AsyncAnthropic"
+        )
+        mock_client = MagicMock()
+        mock_anthropic.return_value = mock_client
+        events = [
+            SimpleNamespace(
+                type="message_start",
+                message=SimpleNamespace(
+                    model=served,
+                    usage=SimpleNamespace(input_tokens=5, output_tokens=1),
+                ),
+            ),
+            SimpleNamespace(
+                type="content_block_delta",
+                delta=SimpleNamespace(type="text_delta", text="Hello"),
+            ),
+        ]
+
+        async def _gen():
+            for event in events:
+                yield event
+
+        mock_client.messages.create = AsyncMock(return_value=_gen())
+        provider = AnthropicLLM(_creds())
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+        config = AnthropicGenerationConfig(model="claude-sonnet-4-6")
+        return [c.model async for c in provider.stream(prompt, config=config)]
+
+    async def test_the_final_chunk_alone_carries_the_served_model(self, mocker):
+        models = await self._stream_models(mocker, "claude-sonnet-4-6-20260101")
+
+        assert models == [None, "claude-sonnet-4-6-20260101"]
+
+    async def test_the_final_chunk_falls_back_to_the_requested_model(self, mocker):
+        models = await self._stream_models(mocker, None)
+
+        assert models == [None, "claude-sonnet-4-6"]
+
     async def test_stream_yields_text_and_usage(self, mocker):
         mock_anthropic = mocker.patch(
             "agent_platform.integrations.llm.anthropic.provider.AsyncAnthropic"
@@ -817,7 +870,8 @@ class TestAnthropicLLMStream:
             SimpleNamespace(
                 type="message_start",
                 message=SimpleNamespace(
-                    usage=SimpleNamespace(input_tokens=5, output_tokens=1)
+                    model=None,
+                    usage=SimpleNamespace(input_tokens=5, output_tokens=1),
                 ),
             ),
             SimpleNamespace(
@@ -865,7 +919,8 @@ class TestAnthropicLLMStream:
             yield SimpleNamespace(
                 type="message_start",
                 message=SimpleNamespace(
-                    usage=SimpleNamespace(input_tokens=50, output_tokens=1)
+                    model=None,
+                    usage=SimpleNamespace(input_tokens=50, output_tokens=1),
                 ),
             )
             yield SimpleNamespace(
@@ -907,7 +962,8 @@ class TestAnthropicLLMStream:
             yield SimpleNamespace(
                 type="message_start",
                 message=SimpleNamespace(
-                    usage=SimpleNamespace(input_tokens=100, output_tokens=2)
+                    model=None,
+                    usage=SimpleNamespace(input_tokens=100, output_tokens=2),
                 ),
             )
             yield SimpleNamespace(

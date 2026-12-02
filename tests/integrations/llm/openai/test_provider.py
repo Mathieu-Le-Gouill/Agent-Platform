@@ -343,6 +343,34 @@ class TestOpenAILLMGenerate:
 
 
 class TestOpenAILLMStream:
+    async def _stream_models(self, mocker, served: list[str | None]):
+        mock_openai = mocker.patch(
+            "agent_platform.integrations.llm.openai.provider.AsyncOpenAI"
+        )
+        mock_client = MagicMock()
+        mock_openai.return_value = mock_client
+        chunks = [make_chat_completion_chunk(content="x", model=m) for m in served]
+
+        async def _gen():
+            for chunk in chunks:
+                yield chunk
+
+        mock_client.chat.completions.create = AsyncMock(return_value=_gen())
+        provider = OpenAILLM(_creds())
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+        config = OpenAIGenerationConfig(model="gpt-4.1")
+        return [c.model async for c in provider.stream(prompt, config=config)]
+
+    async def test_the_final_chunk_alone_carries_the_first_served_model(self, mocker):
+        models = await self._stream_models(mocker, [None, "gpt-4.1-2025", "later"])
+
+        assert models == [None, None, None, "gpt-4.1-2025"]
+
+    async def test_the_final_chunk_falls_back_to_the_requested_model(self, mocker):
+        models = await self._stream_models(mocker, [None, ""])
+
+        assert models == [None, None, "gpt-4.1"]
+
     async def test_stream_yields_text_and_usage(self, mocker):
         mock_openai = mocker.patch(
             "agent_platform.integrations.llm.openai.provider.AsyncOpenAI"
@@ -354,6 +382,7 @@ class TestOpenAILLMStream:
             make_chat_completion_chunk(content="Hello"),
             make_chat_completion_chunk(content=" World", finish_reason="length"),
             SimpleNamespace(
+                model=None,
                 choices=[],
                 usage=SimpleNamespace(prompt_tokens=5, completion_tokens=10),
             ),
@@ -437,6 +466,7 @@ class TestOpenAILLMStream:
                 finish_reason="tool_calls",
             ),
             SimpleNamespace(
+                model=None,
                 choices=[],
                 usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
             ),

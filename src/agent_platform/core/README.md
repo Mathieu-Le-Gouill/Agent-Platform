@@ -15,6 +15,7 @@ core/
 ├── resilience.py     # CircuitBreaker (open/half-open/closed state machine), RateLimiter (token bucket)
 ├── middleware.py     # Middleware protocol + MiddlewarePipeline: generic pre/post hooks around a typed operation
 ├── persistence.py    # Checkpointer[StateT] protocol (save/load/delete) + InMemoryCheckpointer
+├── clock.py          # Clock protocol (now() -> tz-aware UTC datetime) + SystemClock; injected by the composition root or caller, never instantiated on a feature path below it
 ├── codec.py          # RecordCodec: versioned JSON envelope for stored records, base64 bytes, upgrade chain
 ├── token_usage.py    # TokenUsageAggregator: accumulates TokenUsage per string key
 ├── usage.py          # Usage, UsageLimits, UsageTally, UsageLimitExceeded, UnpricedModelError, usage_budget(): usage scopes and opt-in limits
@@ -44,6 +45,11 @@ core/
 │   ├── image_generation/
 │   ├── dataset/
 │   ├── moderation/
+│   ├── web_search/   # BaseWebSearchProvider: search()/asearch() are concrete template methods over
+│   │                   #   abstract _search()/_asearch(); the base applies the `published_before`
+│   │                   #   filter (drops undated results, fail closed) and the `max_results` cut, so
+│   │                   #   no provider can skip them. The filter trusts the date the source states,
+│   │                   #   not the content (edited or backdated pages pass). Schemas: `schemas/web_search.py`
 │   ├── tracing/      # BaseTracer + Span protocol + NoOpTracer default (see below),
 │   │                   #   the one domain whose "no provider installed" case is a
 │   │                   #   usable implementation rather than an error
@@ -66,6 +72,7 @@ core/
     ├── bounding_box.py
     ├── dimensions.py
     ├── vector.py     # SparseVector
+    ├── web_search.py # WebSearchQuery (tz-aware `published_before`), WebSearchResult (`published_at` only when the source states it, `retrieved_at` from the injected Clock)
     └── enums.py
 ```
 
@@ -82,7 +89,11 @@ interfaces/<domain>/
 
 `interfaces/tracing/` has no `config.py` (see below).
 
-`interfaces/llm/` has six files beyond that fixed pattern: `batch.py` (`BaseBatchLLMProvider`, the async batch submit/poll/fetch mixin), `errors.py` (the `LLMError` subtree), `structured.py`, `tool_spec.py` and `tool_calls.py` (all below), and `fallback.py`'s `FallbackLLMProvider` (+ `FallbackEntry`), a `BaseLLMProvider` implementation that tries an ordered list of other `BaseLLMProvider`s, one `CircuitBreaker` per entry, falling through to the next on every failure, though only a retryable one counts against that entry's circuit (see `resilience.py` below). It belongs here rather than in `integrations/` because it composes the ABC generically and imports no vendor SDK, same rule as everything else in `interfaces/`.
+`interfaces/llm/` has nine files beyond that fixed pattern: `batch.py` (`BaseBatchLLMProvider`, the async batch submit/poll/fetch mixin), `errors.py` (the `LLMError` subtree), `structured.py`, `tool_spec.py` and `tool_calls.py` (all below), and `fallback.py`'s `FallbackLLMProvider` (+ `FallbackEntry`), a `BaseLLMProvider` implementation that tries an ordered list of other `BaseLLMProvider`s, one `CircuitBreaker` per entry, falling through to the next on every failure, though only a retryable one counts against that entry's circuit (see `resilience.py` below). It belongs here rather than in `integrations/` because it composes the ABC generically and imports no vendor SDK, same rule as everything else in `interfaces/`.
+
+`provenance.py`, `recording.py` and `replay.py` make an LLM call auditable, generic over the ABC with no vendor SDK (hence core). `provenance.py` holds `PinnedModel` (exact version, training cut-off, release date; an alias such as `latest` is rejected), `request_hash`/`response_hash` (hash scheme v1, below), `CallRecord` (carries `hash_scheme`; a record of another scheme fails validation), the `CallRecorder`/`CallRecordSource` protocols, `InMemoryCallRecords` and `resolve_pinned_config` (a config naming another model raises `ConfigError`). `RecordingLLMProvider` calls only the pinned model and passes a `CallRecord` to the injected recorder before returning; a recorder failure fails the call, a failed call is not recorded, a response whose `model` (the id the vendor served) differs from the pin raises `LLMServedModelMismatchError` and is not recorded, and `stream` is refused (use `agenerate`). `ReplayLLMProvider` answers from a `CallRecordSource` without any network call and raises `LLMReplayMissError` on a missing, mismatched or tampered record, or one whose served model differs from the pin. A pinned local fallback wraps each `FallbackEntry` provider in its own `RecordingLLMProvider`.
+
+Hash scheme v1 is a stored format: callers keep Call Records and replay them across releases. The canonical payload (`canonical_request`) keeps only what the model sees: message and content-block fields minus `id`, `created_at` and `metadata` (and a document's `id`, `metadata` and `source`), tool names, descriptions and `input_schema`, and config fields minus `timeout` and `max_retries`. Model fields set to `None`, `[]` or `{}` are dropped, so a release that adds an optional field leaves existing hashes valid; caller data inside a field (tool arguments, a JSON schema) is never pruned. Every number becomes a string (`str` for integers, `repr` for floats; NaN and infinity raise `ValidationError`), booleans and `null` stay, bytes become URL-safe base64. The payload is serialized as JSON with sorted keys, no whitespace and UTF-8 (`ensure_ascii=False`), and the digest is written `sha256:<hex>`. `tests/core/interfaces/llm/test_provenance.py` pins a golden digest: any change to this form, including a pydantic upgrade that alters `model_json_schema()`, fails that test and needs a new scheme version, never an edit of the golden value.
 
 `interfaces/llm/structured.py` holds `generate_structured(llm, prompt, output_type, config)`: it asks for the JSON schema of a `BaseModel` (or plain text for `str`), validates the answer, and re-asks once through `retry_once_on_invalid`. It returns a `StructuredResult` (`output`, `usage` summed over every attempt, `response` of the accepted attempt) or raises `StructuredOutputError`. `Agent` reuses its `schema_config`, `schema_error` and `schema_correction` functions; `components/generation/llm_task/` builds on it.
 
@@ -90,7 +101,7 @@ interfaces/<domain>/
 
 `interfaces/llm/tool_spec.py` holds `ToolSpec`, the read-only `Protocol` (`name`, `description`, `input_schema`) that the `tools: Sequence[ToolSpec] | None` parameter of `BaseLLMProvider` takes: all an adapter needs to declare a tool to the model. `agents/tools/base.py::Tool` satisfies it structurally, so neither `core/` nor `integrations/` imports `agents/`, not even under `TYPE_CHECKING` (import-linter counts those imports, `exclude_type_checking_imports = false`).
 
-An interface ABC **never imports from any layer above `core/`** (`integrations/` through `evals/`). It may only use `core/schemas/`, `core/config.py`, `core/errors.py`, and `core/credentials.py`. Every domain's `config.py` defines a `<Domain>Config` that extends `core/config.py`'s `ProviderConfig`, the shared base for all provider configs. Domains whose providers are parameterized by a model id (llm, embeddings, reranking, speech, image_generation) extend `ModelConfig` instead, which adds `model: str` on top of `ProviderConfig`; domains without a model concept extend `ProviderConfig` directly (loader, chunking, clustering, vad, classification, dataset) or through `RequestOptions` when they are network-bound (ocr, translation, vector_store, moderation, mcp). Model-backed domains mix in `RequestOptions` as well.
+An interface ABC **never imports from any layer above `core/`** (`integrations/` through `evals/`). It may only use `core/schemas/`, `core/config.py`, `core/errors.py`, and `core/credentials.py`. Every domain's `config.py` defines a `<Domain>Config` that extends `core/config.py`'s `ProviderConfig`, the shared base for all provider configs. Domains whose providers are parameterized by a model id (llm, embeddings, reranking, speech, image_generation) extend `ModelConfig` instead, which adds `model: str` on top of `ProviderConfig`; domains without a model concept extend `ProviderConfig` directly (loader, chunking, clustering, vad, classification, dataset) or through `RequestOptions` when they are network-bound (ocr, translation, vector_store, moderation, web_search, mcp). Model-backed domains mix in `RequestOptions` as well.
 
 **Where a field belongs:** put it on the shared `<Domain>Config` only if almost every provider in the domain actually uses it. If just one or two do, it belongs on that provider's own `config.py` instead (e.g. `max_samples` lives on `SileroVadConfig`, not `VADConfig`, since only Silero needs it). Fields no provider uses get deleted, not kept around. One exception: a field a cross-cutting caller sets regardless of backend (`OCRConfig.min_confidence`) can stay on the shared config even if a specific provider ignores it. `GenerationConfig.reasoning_effort` and `parallel_tool_calls` use this exception: callers set them whatever the provider, and a provider without the control warns and skips the field.
 

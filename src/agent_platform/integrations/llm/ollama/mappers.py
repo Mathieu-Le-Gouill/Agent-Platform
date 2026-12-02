@@ -161,7 +161,7 @@ def from_native_response(response: ChatResponse, model: str) -> LLMResponse:
             input_tokens=response.prompt_eval_count or 0,
             output_tokens=response.eval_count or 0,
         ),
-        model=model,
+        model=response.model or model,
         finish_reason=to_finish_reason(response.done_reason),
     )
 

@@ -220,6 +220,7 @@ class AnthropicLLM(
             # carries cumulative counts, so the last one wins.
             usage: TokenUsage | None = None
             stop_reason: str | None = None
+            served_model: str | None = None
             events = cast(
                 "AsyncStream[RawMessageStreamEvent]",
                 await client.messages.create(
@@ -272,6 +273,7 @@ class AnthropicLLM(
                             ],
                         )
                     elif event.type == "message_start":
+                        served_model = served_model or event.message.model
                         usage = usage_from_native(event.message.usage)
                     elif event.type == "message_delta":
                         if event.delta.stop_reason is not None:
@@ -280,7 +282,12 @@ class AnthropicLLM(
                             usage = usage_from_native(event.usage, usage)
 
                 finished = True
-                yield self._end_stream(call, usage, to_finish_reason(stop_reason))
+                yield self._end_stream(
+                    call,
+                    usage,
+                    to_finish_reason(stop_reason),
+                    served_model or resolved.model,
+                )
             finally:
                 if not finished:
                     self._record_unfinished_stream(usage, resolved)

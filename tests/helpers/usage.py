@@ -107,4 +107,9 @@ class ScriptedLLM(NativeLLMProvider[GenerationConfig, object, object, LLMRespons
                         for index, tc in enumerate(response.message.tool_calls)
                     ],
                 )
-            yield self._end_stream(call, response.usage, response.finish_reason)
+            yield self._end_stream(
+                call,
+                response.usage,
+                response.finish_reason,
+                response.model or resolved.model,
+            )

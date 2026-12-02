@@ -289,7 +289,7 @@ def from_native_response(response: Message, model: str) -> LLMResponse:
     return LLMResponse(
         message=AssistantMessage(content=content, tool_calls=tool_calls),
         usage=usage_from_native(response.usage),
-        model=model,
+        model=response.model or model,
         finish_reason=to_finish_reason(response.stop_reason),
         response_id=response.id,
     )

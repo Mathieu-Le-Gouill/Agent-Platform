@@ -53,21 +53,25 @@ def from_chat_completion(response: Any, model: str) -> LLMResponse:
     return LLMResponse(
         message=AssistantMessage(content=message.content or "", tool_calls=tool_calls),
         usage=usage_from_chat_completion(response.usage),
-        model=model,
+        model=response.model or model,
         finish_reason=to_finish_reason(response.choices[0].finish_reason),
         response_id=response.id,
     )
 
 
 class ChatCompletionStream:
-    """Turns stream chunks into `StreamChunk`s, keeping the usage and the raw
-    finish reason, which arrive on their own chunks, for the end of stream."""
+    """Turns stream chunks into `StreamChunk`s, keeping the usage, the raw
+    finish reason and the first served model, which arrive on their own
+    chunks, for the end of stream."""
 
     def __init__(self) -> None:
         self.usage: TokenUsage | None = None
         self.raw_finish_reason: str | None = None
+        self.model: str | None = None
 
     def read(self, chunk: Any) -> Iterator[StreamChunk]:
+        if chunk.model and self.model is None:
+            self.model = chunk.model
         if chunk.choices:
             choice = chunk.choices[0]
             if choice.finish_reason is not None:

@@ -30,6 +30,7 @@ from agent_platform.agents.tools.search.tool import (
 from agent_platform.agents.tools.summarize.tool import SummarizeInput, SummarizeTool
 from agent_platform.agents.tools.transcribe.tool import TranscribeInput, TranscribeTool
 from agent_platform.agents.tools.translate.tool import TranslateInput, TranslateTool
+from agent_platform.agents.tools.web_search.tool import WebSearchInput, WebSearchTool
 
 __all__ = [
     "Tool",
@@ -59,6 +60,8 @@ __all__ = [
     "GenerateImageTool",
     "SummarizeInput",
     "SummarizeTool",
+    "WebSearchInput",
+    "WebSearchTool",
     "safe_call",
     "MCPToolAdapter",
     "discover_mcp_tools",

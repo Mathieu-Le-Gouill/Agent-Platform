@@ -226,7 +226,7 @@ def from_native_response(
     return LLMResponse(
         message=AssistantMessage(content="".join(text_parts), tool_calls=tool_calls),
         usage=usage_from_native(response.usage_metadata),
-        model=model,
+        model=response.model_version or model,
         finish_reason=to_finish_reason(candidate.finish_reason if candidate else None),
         response_id=response.response_id,
     )

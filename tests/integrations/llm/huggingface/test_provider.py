@@ -271,6 +271,17 @@ class TestToNativeParams:
 
 
 class TestFromNative:
+    def test_model_is_the_one_the_vendor_served(self):
+        response = make_chat_completion("Hi", model="test/model-served")
+        result = _from_native_response(response, model="test/model")
+        assert result.model == "test/model-served"
+
+    @pytest.mark.parametrize("served", [None, ""])
+    def test_model_falls_back_to_requested_without_a_served_id(self, served):
+        response = make_chat_completion("Hi", model=served)
+        result = _from_native_response(response, model="test/model")
+        assert result.model == "test/model"
+
     def test_simple_message(self):
         response = make_chat_completion(
             "Hello world", prompt_tokens=1, completion_tokens=2
@@ -519,6 +530,34 @@ class TestHuggingFaceLLMGenerate:
 
 
 class TestHuggingFaceLLMStream:
+    async def _stream_models(self, mocker, served: list[str | None]):
+        mock_client_cls = mocker.patch(
+            "agent_platform.integrations.llm.huggingface.provider.AsyncInferenceClient"
+        )
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        chunks = [make_chat_completion_chunk(content="x", model=m) for m in served]
+
+        async def _gen():
+            for chunk in chunks:
+                yield chunk
+
+        mock_client.chat_completion = AsyncMock(return_value=_gen())
+        provider = HuggingFaceLLM(_creds(), model="test/model")
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+        config = HuggingFaceGenerationConfig(model="test/model")
+        return [c.model async for c in provider.stream(prompt, config=config)]
+
+    async def test_the_final_chunk_alone_carries_the_first_served_model(self, mocker):
+        models = await self._stream_models(mocker, [None, "test/model-v2", "later"])
+
+        assert models == [None, None, None, "test/model-v2"]
+
+    async def test_the_final_chunk_falls_back_to_the_requested_model(self, mocker):
+        models = await self._stream_models(mocker, [None, ""])
+
+        assert models == [None, None, "test/model"]
+
     async def test_stream_yields_text_and_usage(self, mocker):
         mock_client_cls = mocker.patch(
             "agent_platform.integrations.llm.huggingface.provider.AsyncInferenceClient"
@@ -530,6 +569,7 @@ class TestHuggingFaceLLMStream:
             make_chat_completion_chunk(content="Hello"),
             make_chat_completion_chunk(content=" World", finish_reason="length"),
             SimpleNamespace(
+                model=None,
                 choices=[],
                 usage=SimpleNamespace(prompt_tokens=5, completion_tokens=10),
             ),
@@ -618,6 +658,7 @@ class TestHuggingFaceLLMStream:
                 finish_reason="tool_calls",
             ),
             SimpleNamespace(
+                model=None,
                 choices=[],
                 usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
             ),

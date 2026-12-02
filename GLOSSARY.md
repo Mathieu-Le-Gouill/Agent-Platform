@@ -24,6 +24,26 @@ _Avoid_: Flow, chain, workflow
 The `"<provider>:<model>"` text that names both which Provider to use and which of its models to bind.
 _Avoid_: Model id, model name (for the combined form)
 
+**Pinned Model**:
+An exact model version, with its training cut-off and release date, that an LLM call is restricted to.
+_Avoid_: Model alias
+
+**Served Model**:
+The model id a vendor reports it actually answered with (`LLMResponse.model`), which must equal the Pinned Model version for a Call Record.
+_Avoid_: Requested model
+
+**Call Record**:
+The hashed request and response of one LLM call, kept so the call can be audited or replayed.
+_Avoid_: Trace, log entry
+
+**Replay**:
+Answering an LLM call from its Call Record without calling a model.
+_Avoid_: Cache, mock
+
+**Clock**:
+The injected source of "now" (`core/clock.py`), so a caller can fix the time for a replay or a backtest.
+_Avoid_: Timer, time provider
+
 **LLM Task**:
 One prompt paired with the type of answer it must return, runnable on any LLM Provider.
 _Avoid_: Classifier, chain, prompt template
@@ -89,6 +109,10 @@ _Avoid_: Function, action, plugin, skill
 **Tool Call**:
 One request by the model to run a Tool with given arguments, identified by a call id.
 _Avoid_: Function call, invocation
+
+**Web Search Result**:
+One dated hit from a web search: url, title, snippet, the publication time when the source states it, and when it was retrieved.
+_Avoid_: Hit, page, document (Document is a different term)
 
 **Remote Tool**:
 A Tool served by an external MCP server rather than implemented in-process.

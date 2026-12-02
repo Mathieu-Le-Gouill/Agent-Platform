@@ -91,6 +91,16 @@ from `integrations/persistence`: it stores the checkpoint through
 `core/codec.py` (`WorkflowCheckpoint.FORMAT_VERSION`), so the state must be
 JSON-serializable through pydantic.
 
+Treat a checkpoint as a rebuildable cache, never as the state of record.
+It exists so an interrupted run can continue, and deleting it costs a re-run
+from the entry point plus the usage it stored (see **Usage** below: a budget
+spanning restarts no longer counts what the run spent before). Anything that
+must outlive the run (decisions, predictions, the provenance of an LLM call)
+belongs in the application's own store, written by a node or after `arun()`
+returns. A checkpoint the codec can no longer read
+(`UnsupportedFormatVersionError`, `RecordFormatError`) is dropped and the run
+restarted, not repaired by hand.
+
 **Usage.** To cap a workflow run, wrap it in a budget:
 `with usage_budget(UsageLimits(...)): async for state in workflow.arun(...)`.
 Every model and tool call of every node counts toward it (`core/usage.py`).

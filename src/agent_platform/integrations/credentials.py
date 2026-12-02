@@ -22,6 +22,7 @@ __all__ = [
     "PicoVoiceCredentials",
     "PineconeCredentials",
     "QdrantCredentials",
+    "TavilyCredentials",
     "VoyageCredentials",
     "WeaviateCredentials",
 ]
@@ -139,6 +140,12 @@ class PineconeCredentials(Credentials, frozen=True):
 class QdrantCredentials(Credentials, frozen=True):
     api_key: SecretStr | None = Field(
         default_factory=lambda: secret_from_env("QDRANT_API_KEY")
+    )
+
+
+class TavilyCredentials(Credentials, frozen=True):
+    api_key: SecretStr | None = Field(
+        default_factory=lambda: secret_from_env("TAVILY_API_KEY")
     )
 
 

@@ -71,8 +71,10 @@ def make_chat_completion_chunk(
     content: str | None = None,
     tool_calls: list[SimpleNamespace] | None = None,
     finish_reason: str | None = None,
+    model: str | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
+        model=model,
         choices=[
             SimpleNamespace(
                 delta=SimpleNamespace(content=content, tool_calls=tool_calls),
@@ -90,9 +92,11 @@ def make_chat_completion(
     completion_tokens: int = 0,
     finish_reason: str | None = "stop",
     id: str = "resp-1",
+    model: str | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         id=id,
+        model=model,
         choices=[
             SimpleNamespace(
                 message=SimpleNamespace(content=content, tool_calls=tool_calls),

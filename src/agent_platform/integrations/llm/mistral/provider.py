@@ -179,6 +179,7 @@ class MistralLLM(
             # Stream-wide index per call id: the SDK's own `index` defaults
             # to 0 on every chunk, which would merge separate calls.
             call_indices: dict[str, int] = {}
+            served_model: str | None = None
             events = await client.chat.stream_async(
                 model=resolved.model,
                 messages=messages,  # type: ignore[arg-type]
@@ -186,6 +187,7 @@ class MistralLLM(
             )
             async for event in events:
                 chunk = event.data
+                served_model = served_model or chunk.model
                 if chunk.choices:
                     choice = chunk.choices[0]
                     if choice.finish_reason is not None:
@@ -224,4 +226,9 @@ class MistralLLM(
                         output_tokens=chunk.usage.completion_tokens or 0,
                     )
 
-            yield self._end_stream(call, usage, to_finish_reason(raw_finish_reason))
+            yield self._end_stream(
+                call,
+                usage,
+                to_finish_reason(raw_finish_reason),
+                served_model or resolved.model,
+            )
