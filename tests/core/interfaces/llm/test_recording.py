@@ -1,4 +1,3 @@
-from datetime import date
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -14,13 +13,10 @@ from agent_platform.core.interfaces.llm.provenance import (
 )
 from agent_platform.core.interfaces.llm.recording import RecordingLLMProvider
 from agent_platform.core.schemas.message import Prompt
+from agent_platform.integrations.llm.ollama.config import OllamaGenerationConfig
 from tests.helpers import make_fake_llm_response
 
-PINNED = PinnedModel(
-    version="model-2025-01-01",
-    training_cutoff=date(2024, 6, 1),
-    release_date=date(2025, 1, 1),
-)
+PINNED = PinnedModel(version="model-2025-01-01")
 
 
 def _served(model: str = PINNED.version):
@@ -104,6 +100,39 @@ class TestGenerate:
 
         inner.generate.assert_not_called()
         recorder.record.assert_not_called()
+
+
+class TestWeightsDigestPin:
+    _DIGEST = "c" * 64
+
+    def _pinned(self) -> PinnedModel:
+        return PINNED.model_copy(update={"weights_digest": self._DIGEST})
+
+    async def test_the_record_carries_the_digest_in_request_and_pin(
+        self, inner, recorder, prompt
+    ):
+        llm = RecordingLLMProvider(inner, self._pinned(), recorder)
+
+        await llm.agenerate(
+            prompt,
+            OllamaGenerationConfig(expected_digest=self._DIGEST),
+        )
+
+        record = recorder.arecord.await_args.args[0]
+        assert record.request["config"]["expected_digest"] == self._DIGEST
+        assert record.pinned.weights_digest == self._DIGEST
+        assert record.is_intact()
+
+    async def test_a_digest_pin_without_a_config_calls_nothing(
+        self, inner, recorder, prompt
+    ):
+        llm = RecordingLLMProvider(inner, self._pinned(), recorder)
+
+        with pytest.raises(ConfigError, match="expected_digest"):
+            await llm.agenerate(prompt)
+
+        inner.agenerate.assert_not_called()
+        recorder.arecord.assert_not_called()
 
 
 class TestAgenerate:

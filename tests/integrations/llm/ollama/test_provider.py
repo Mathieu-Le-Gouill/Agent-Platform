@@ -10,6 +10,7 @@ from pydantic import ValidationError as PydanticValidationError
 from agent_platform.agents.tools.base import Tool
 from agent_platform.core.credentials import ClientOptions
 from agent_platform.core.errors import ConfigError, ProviderError
+from agent_platform.core.interfaces.llm.errors import LLMServedModelMismatchError
 from agent_platform.core.interfaces.llm.response import ResponseFormat
 from agent_platform.core.schemas.document import AudioDocument, ImageDocument
 from agent_platform.core.schemas.enums import AudioFormat, FinishReason, ImageFormat
@@ -765,7 +766,7 @@ class TestExpectedDigest:
         await provider.agenerate(prompt, config=self._config())
         async_client.list.return_value = _tags(("llama3.2:latest", _OTHER_DIGEST))
 
-        with pytest.raises(ConfigError, match="digest"):
+        with pytest.raises(LLMServedModelMismatchError, match="digest"):
             await provider.agenerate(prompt, config=self._config())
 
         async_client.chat.assert_awaited_once()
@@ -773,30 +774,64 @@ class TestExpectedDigest:
     async def test_a_mismatched_digest_fails_closed_before_any_call(self, async_client):
         prompt = Prompt(messages=[UserMessage(content="Hi")])
 
-        with pytest.raises(ConfigError, match="digest"):
+        with pytest.raises(LLMServedModelMismatchError, match="digest") as caught:
             await OllamaLLM().agenerate(
                 prompt, config=self._config(digest=_OTHER_DIGEST)
             )
 
+        assert caught.value.code == "llm_model_digest_mismatch"
         async_client.chat.assert_not_called()
         async_client.list.assert_awaited_once()
 
+    async def test_a_digest_mismatch_is_not_retried(self, async_client, no_retry_sleep):
+        async_client.list.return_value = _tags(("llama3.2:latest", _OTHER_DIGEST))
+        config = self._config().model_copy(update={"max_retries": 3})
+
+        with pytest.raises(LLMServedModelMismatchError) as caught:
+            await OllamaLLM().agenerate(
+                Prompt(messages=[UserMessage(content="Hi")]), config=config
+            )
+
+        assert caught.value.retryable is False
+        async_client.list.assert_awaited_once()
+        async_client.chat.assert_not_called()
+
+    def test_sync_digest_mismatch_is_not_retried(self, mocker, no_retry_sleep):
+        client = MagicMock()
+        client.list.return_value = _tags(("llama3.2:latest", _OTHER_DIGEST))
+        mocker.patch(
+            "agent_platform.integrations.llm.ollama.provider.Client",
+            return_value=client,
+        )
+        config = self._config().model_copy(update={"max_retries": 3})
+
+        with pytest.raises(LLMServedModelMismatchError):
+            OllamaLLM().generate(
+                Prompt(messages=[UserMessage(content="Hi")]), config=config
+            )
+
+        client.list.assert_called_once()
+
     @pytest.mark.parametrize(
-        ("listing", "code"),
+        ("listing", "code", "error"),
         [
-            (_tags(("llama3.2:latest", _OTHER_DIGEST)), "llm_model_digest_mismatch"),
-            (_tags(), "llm_model_not_found"),
+            (
+                _tags(("llama3.2:latest", _OTHER_DIGEST)),
+                "llm_model_digest_mismatch",
+                LLMServedModelMismatchError,
+            ),
+            (_tags(), "llm_model_not_found", ConfigError),
         ],
     )
     async def test_the_error_never_echoes_a_credentialed_base_url(
-        self, async_client, listing, code
+        self, async_client, listing, code, error
     ):
         async_client.list.return_value = listing
         provider = OllamaLLM(
             client_options=ClientOptions(base_url="http://user:s3cret@ollama:11434")
         )
 
-        with pytest.raises(ConfigError) as caught:
+        with pytest.raises(error) as caught:
             await provider.agenerate(
                 Prompt(messages=[UserMessage(content="Hi")]), config=self._config()
             )
@@ -849,7 +884,7 @@ class TestExpectedDigest:
             model="llama3.2", options={"expected_digest": _OTHER_DIGEST}
         )
 
-        with pytest.raises(ConfigError):
+        with pytest.raises(LLMServedModelMismatchError):
             await provider.agenerate(Prompt(messages=[UserMessage(content="Hi")]))
 
     def test_sync_generate_runs_when_the_digest_matches(self, mocker):
@@ -876,21 +911,23 @@ class TestExpectedDigest:
             return_value=client,
         )
 
-        with pytest.raises(ConfigError):
+        with pytest.raises(LLMServedModelMismatchError) as caught:
             OllamaLLM().generate(
                 Prompt(messages=[UserMessage(content="Hi")]), config=self._config()
             )
 
+        assert caught.value.code == "llm_model_digest_mismatch"
         client.chat.assert_not_called()
 
     async def test_stream_checks_the_digest(self, async_client):
         async_client.list.return_value = _tags(("llama3.2:latest", _OTHER_DIGEST))
         prompt = Prompt(messages=[UserMessage(content="Hi")])
 
-        with pytest.raises(ConfigError):
+        with pytest.raises(LLMServedModelMismatchError) as caught:
             async for _ in OllamaLLM().stream(prompt, config=self._config()):
                 pass
 
+        assert caught.value.code == "llm_model_digest_mismatch"
         async_client.chat.assert_not_called()
 
     @pytest.mark.parametrize(

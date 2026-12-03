@@ -25,7 +25,7 @@ The `"<provider>:<model>"` text that names both which Provider to use and which 
 _Avoid_: Model id, model name (for the combined form)
 
 **Pinned Model**:
-An exact model version, with its training cut-off and release date, that an LLM call is restricted to.
+An exact model version, optionally bound to a weights digest, that an LLM call is restricted to.
 _Avoid_: Model alias
 
 **Served Model**:
@@ -41,7 +41,7 @@ Answering an LLM call from its Call Record without calling a model.
 _Avoid_: Cache, mock
 
 **Clock**:
-The injected source of "now" (`core/clock.py`), so a caller can fix the time for a replay or a backtest.
+The injected source of "now" (`core/clock.py`), so a caller can fix the time, e.g. for a replay or a test.
 _Avoid_: Timer, time provider
 
 **LLM Task**:

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from agent_platform.core.errors import PlatformError, ProviderError
 from agent_platform.core.interfaces.llm.base import BaseLLMProvider
 from agent_platform.core.interfaces.llm.config import GenerationConfig
+from agent_platform.core.interfaces.llm.errors import LLMServedModelMismatchError
 from agent_platform.core.interfaces.llm.response import LLMResponse, StreamChunk
 from agent_platform.core.interfaces.llm.tool_spec import ToolSpec
 from agent_platform.core.resilience import CircuitBreaker, CircuitState, RateLimiter
@@ -15,8 +16,10 @@ from agent_platform.core.usage import UnpricedModelError, UsageLimitExceeded
 __all__ = ["FallbackEntry", "FallbackLLMProvider"]
 
 # A limit, or a cost limit's missing price, belongs to the caller, not the
-# provider: falling through to the next entry would hide it.
-_CALLER_ERRORS = (UsageLimitExceeded, UnpricedModelError)
+# provider: falling through to the next entry would hide it. A pin violation
+# means the vendor serves something other than what was pinned: retrying
+# another vendor would hide it too.
+_CALLER_ERRORS = (UsageLimitExceeded, UnpricedModelError, LLMServedModelMismatchError)
 
 
 @dataclass(frozen=True)
