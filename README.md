@@ -82,6 +82,37 @@ uv run --extra dev --extra all pytest -v
 
 Extras are named `<domain>-<provider>` (e.g. `stt-whisperx`, `ocr-tesseract`); see `pyproject.toml` for the full list. Requires Python 3.11 or 3.12. Some providers have system dependencies (Tesseract, CUDA for WhisperX). No `uv` installed? `python -m venv .venv && source .venv/bin/activate && pip install -e ".[dev]"` also works, but ignores `uv.lock` and installs the newest versions `pyproject.toml` allows, so it can differ from CI and the Docker image.
 
+## Stability and versioning
+
+### Versioning
+
+The version follows [Semantic Versioning](https://semver.org/) with the pre-1.0 rule: while the version is `0.x`, a minor bump (`0.3` to `0.4`) may break the public API, and a patch bump (`0.3.0` to `0.3.1`) never does. Pin `agent_platform>=0.3,<0.4`, or an exact version.
+
+- A breaking commit carries `!` in its Conventional Commits subject (see [Commit messages](#commit-messages)).
+- No deprecation period is promised before 1.0: a removal or rename lands in a minor release and is marked breaking.
+- Releases are git tags `vX.Y.Z` on `main`.
+
+### Public API
+
+The minor and patch rule above applies to:
+
+- Every module or name under `agent_platform` without a leading underscore (the PEP 8 convention). This includes names no `__init__` re-exports, such as `agent_platform.core.interfaces.llm.provenance.PinnedModel`.
+- Providers, imported from the domain package (`from agent_platform.integrations.llm import OpenAILLM`, resolved lazily from that package's `_PROVIDERS` map). The nested provider module (`...llm.openai.openai`) is not public even though it has no underscore.
+- The `Settings` environment variables (`config/settings.py`).
+- The `agent-platform-eval` CLI.
+- The HTTP routes of `api/` (`/chat`, `/chat/stream`, `/health`) and their request and response shapes.
+
+Not public: any module or name starting with `_` anywhere in its dotted path, nested provider modules, `tests/` and `tests/helpers/`.
+
+Under `0.x` this broad promise still allows a breaking change in a minor release (see [Versioning](#versioning)).
+
+### Stored formats
+
+A stored format is data a caller persists and reads back with a later release. It changes through its own versioning, never silently and never only through a package version bump:
+
+- **Hash scheme `v1`**: `CallRecord` (its `hash_scheme` field) and the `request_hash`/`response_hash` digests. A change to the canonical form or the digests creates a new scheme (`v2`). A record of another scheme fails validation and must be re-recorded, because hashes cannot be upgraded. The canonical-form rules are in [`core/README.md`](src/agent_platform/core/README.md#reproducible-llm-calls-opt-in).
+- **`ConversationRecord`** (format version 2) and **`WorkflowCheckpoint`** (format version 2), both encoded through `core/codec.py`. A change an old payload cannot validate against bumps `FORMAT_VERSION` and adds a `FORMAT_UPGRADES` step, so older payloads still load. A payload written by a newer release raises `UnsupportedFormatVersionError`. See [`codec.py`](src/agent_platform/core/README.md#codecpy-versioned-record-format) in `core/README.md`.
+
 ## Development
 
 ```bash

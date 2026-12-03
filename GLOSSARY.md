@@ -145,6 +145,10 @@ _Avoid_: Session, snapshot, Checkpoint (reserved for Workflow Runs)
 The number a saved record carries to say which shape its content has, so a newer release can still read older records and an older one refuses newer records instead of misreading them.
 _Avoid_: Schema version, revision
 
+**Stored Format**:
+Data a caller persists and reads back with a later release: Call Records under a hash scheme, Conversation Records and workflow Checkpoints. It changes only through a new hash scheme or a Format Version bump.
+_Avoid_: Persisted schema, serialization format, wire format
+
 **Usage**:
 What model, embedding and tool calls consumed: billed tokens (cached input and reasoning included), model responses (requests), Tool Calls, and the input tokens of embedding calls, counted apart from the model's. Its cost is the money estimate of those tokens, priced with the model each call requested.
 _Avoid_: Cost (reserved for money), consumption, quota
