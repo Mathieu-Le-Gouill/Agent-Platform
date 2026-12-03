@@ -106,9 +106,12 @@ ToolError
     action with no trace evidence.
 
   Cost is attached in `agent.py::_record_usage`: the estimator prices each
-  `TokenUsage` and `emit(ModelCost(...))` stamps it onto the enclosing span
-  (the provider's own `chat` span is already closed by then). When several
-  model calls share one `invoke_agent` span the attribute reports the latest.
+  `TokenUsage` and `emit(ModelCost(...))` stamps it onto the current span.
+  For a non-streamed call that is the enclosing span (the provider's own
+  `chat` span is already closed by then), and when several model calls share
+  one `invoke_agent` span the attribute reports the latest. A stream yields
+  its usage chunk while its `chat` span is still open, so a streamed call's
+  cost lands on that `chat` span.
   A model the estimator has no price for emits nothing, and
   `Agent.estimated_cost` is then `None`.
 

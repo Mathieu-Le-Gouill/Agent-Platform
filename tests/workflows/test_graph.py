@@ -19,7 +19,7 @@ from agent_platform.workflows.errors import (
 from agent_platform.workflows.graph import END, WorkflowGraph
 from agent_platform.workflows.nodes.router import FALSE, TRUE, binary_router
 from agent_platform.workflows.state import WorkflowCheckpoint, WorkflowState
-from tests.helpers.usage import ScriptedLLM, usage_response
+from tests.helpers.llm import FakeLLMProvider, usage_response
 
 
 class CounterState(WorkflowState):
@@ -301,11 +301,11 @@ class TestCheckpointingAndResume:
 
 
 _PRICING = StaticPricingTable(
-    {"scripted-model": ModelPricing(input_per_1k=1.0, output_per_1k=1.0)}
+    {"fake-model": ModelPricing(input_per_1k=1.0, output_per_1k=1.0)}
 )
 
 
-def _model_graph(llm: ScriptedLLM, *, fail_second: bool = False):
+def _model_graph(llm: FakeLLMProvider, *, fail_second: bool = False):
     """`ask` then `ask_again`, each one model call (10 in, 5 out)."""
 
     async def ask(state: CounterState) -> CounterState:
@@ -346,7 +346,7 @@ class _FailingSaves(InMemoryCheckpointer):
 
 class TestWorkflowUsage:
     async def test_each_checkpoint_stores_the_runs_usage_so_far(self):
-        workflow = _model_graph(ScriptedLLM(_answers(2))).compile()
+        workflow = _model_graph(FakeLLMProvider(_answers(2))).compile()
         checkpointer = InMemoryCheckpointer()
         saved_requests = []
 
@@ -361,7 +361,7 @@ class TestWorkflowUsage:
         assert saved.usage.tokens.total_tokens == 30
 
     async def test_a_budget_around_the_run_counts_every_node(self):
-        workflow = _model_graph(ScriptedLLM(_answers(2))).compile()
+        workflow = _model_graph(FakeLLMProvider(_answers(2))).compile()
 
         with usage_budget() as budget:
             async for _ in workflow.arun(CounterState()):
@@ -370,7 +370,7 @@ class TestWorkflowUsage:
         assert budget.usage.requests == 2
 
     async def test_a_failed_node_saves_what_it_spent_and_is_retried_on_resume(self):
-        llm = ScriptedLLM(_answers(2))
+        llm = FakeLLMProvider(_answers(2))
         workflow = _model_graph(llm, fail_second=True).compile()
         checkpointer = InMemoryCheckpointer()
 
@@ -392,7 +392,9 @@ class TestWorkflowUsage:
     async def test_a_failed_save_after_a_node_failure_keeps_the_node_error(
         self, caplog
     ):
-        workflow = _model_graph(ScriptedLLM(_answers(2)), fail_second=True).compile()
+        workflow = _model_graph(
+            FakeLLMProvider(_answers(2)), fail_second=True
+        ).compile()
 
         with pytest.raises(RuntimeError, match="after paying"):
             async for _ in workflow.arun(
@@ -403,7 +405,7 @@ class TestWorkflowUsage:
         assert "Could not save the checkpoint of workflow run 'r'" in caplog.text
 
     async def test_resume_adds_the_stored_usage_to_its_budgets(self):
-        llm = ScriptedLLM(_answers(1))
+        llm = FakeLLMProvider(_answers(1))
         workflow = _model_graph(llm).compile()
         checkpointer = InMemoryCheckpointer()
         await checkpointer.save(
@@ -422,10 +424,10 @@ class TestWorkflowUsage:
                     pass
 
         assert budget.usage.requests == 3
-        assert llm.vendor_calls == 0
+        assert llm.calls == []
 
     async def test_a_resumed_run_keeps_counting_from_the_stored_usage(self):
-        workflow = _model_graph(ScriptedLLM(_answers(1))).compile()
+        workflow = _model_graph(FakeLLMProvider(_answers(1))).compile()
         checkpointer = InMemoryCheckpointer()
         await checkpointer.save(
             "r",
@@ -444,7 +446,7 @@ class TestWorkflowUsage:
         assert saved.usage.requests == 4
 
     async def test_checkpoints_store_cost_with_the_compiled_estimator(self):
-        workflow = _model_graph(ScriptedLLM(_answers(2))).compile(
+        workflow = _model_graph(FakeLLMProvider(_answers(2))).compile(
             cost_estimator=_PRICING
         )
         checkpointer = InMemoryCheckpointer()
@@ -462,7 +464,7 @@ class TestWorkflowUsage:
     async def test_a_checkpointed_run_under_a_cost_limit_needs_an_estimator(
         self, resume
     ):
-        llm = ScriptedLLM(_answers(2))
+        llm = FakeLLMProvider(_answers(2))
         workflow = _model_graph(llm).compile()
         checkpointer = InMemoryCheckpointer()
         await checkpointer.save(
@@ -481,10 +483,10 @@ class TestWorkflowUsage:
                 async for _ in states:
                     pass
 
-        assert llm.vendor_calls == 0
+        assert llm.calls == []
 
     async def test_an_unsaved_run_under_a_cost_limit_needs_no_estimator(self):
-        workflow = _model_graph(ScriptedLLM(_answers(2))).compile()
+        workflow = _model_graph(FakeLLMProvider(_answers(2))).compile()
 
         with usage_budget(UsageLimits(cost_limit=1.0), cost_estimator=_PRICING):
             states = [s async for s in workflow.arun(CounterState())]

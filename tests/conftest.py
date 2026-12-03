@@ -23,6 +23,7 @@ from agent_platform.core.schemas.message import (
     UserMessage,
 )
 from agent_platform.core.schemas.token import TokenUsage
+from tests.helpers.llm import FakeLLMProvider
 
 
 @pytest.fixture
@@ -88,11 +89,8 @@ def mock_langchain_response() -> MagicMock:
 
 
 @pytest.fixture
-def mock_llm():
-    llm = MagicMock()
-    llm.agenerate = AsyncMock()
-    llm.stream = MagicMock()
-    return llm
+def fake_llm() -> FakeLLMProvider:
+    return FakeLLMProvider()
 
 
 @pytest.fixture

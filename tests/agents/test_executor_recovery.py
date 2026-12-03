@@ -18,7 +18,6 @@ from agent_platform.core.interfaces.llm.response import (
 from agent_platform.core.schemas.message import UserMessage
 from tests.helpers import (
     make_fake_llm_response,
-    make_fake_stream,
     make_text_stream_chunks,
     make_tool_call_stream_chunks,
 )
@@ -27,64 +26,55 @@ from tests.helpers.agents import Answer, StrictWeatherTool, invoke_agent_span
 
 class TestExecutorToolCallRecovery:
     @pytest.mark.asyncio
-    async def test_single_bad_call_recovered_on_retry(self, mock_llm):
-        call_count = 0
-
-        async def gen(**kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return make_fake_llm_response(
-                    content="",
-                    tool_calls=[{"id": "c1", "name": "strict_weather", "args": {}}],
-                )
-            if call_count == 2:
-                return make_fake_llm_response(
-                    content="",
-                    tool_calls=[
-                        {
-                            "id": "c2",
-                            "name": "strict_weather",
-                            "args": {"location": "Paris"},
-                        }
-                    ],
-                )
-            return make_fake_llm_response(content="Sunny in Paris")
-
-        mock_llm.agenerate.side_effect = gen
+    async def test_single_bad_call_recovered_on_retry(self, fake_llm):
+        fake_llm.script(
+            make_fake_llm_response(
+                content="",
+                tool_calls=[{"id": "c1", "name": "strict_weather", "args": {}}],
+            ),
+            make_fake_llm_response(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "c2",
+                        "name": "strict_weather",
+                        "args": {"location": "Paris"},
+                    }
+                ],
+            ),
+            make_fake_llm_response(content="Sunny in Paris"),
+        )
         registry = ToolRegistry()
         registry.register(StrictWeatherTool())
-        agent = Agent(name="recovering", llm=mock_llm, tool_registry=registry)
+        agent = Agent(name="recovering", llm=fake_llm, tool_registry=registry)
         ex = AgentExecutor(agent)
 
         result = await ex.run("Weather in Paris?")
 
         assert result == "Sunny in Paris"
-        assert call_count == 3
+        assert len(fake_llm.calls) == 3
 
     @pytest.mark.asyncio
-    async def test_repeated_bad_calls_raise_after_one_retry(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(
+    async def test_repeated_bad_calls_raise_after_one_retry(self, fake_llm):
+        bad_call = make_fake_llm_response(
             content="", tool_calls=[{"id": "c1", "name": "strict_weather", "args": {}}]
         )
         registry = ToolRegistry()
         registry.register(StrictWeatherTool())
-        agent = Agent(name="stuck", llm=mock_llm, tool_registry=registry)
+        agent = Agent(name="stuck", llm=fake_llm, tool_registry=registry)
         ex = AgentExecutor(agent)
 
         for run in (
             lambda: ex.run("Weather in Paris?"),
             lambda: ex.run_with_messages([UserMessage(content="Weather in Paris?")]),
         ):
-            mock_llm.agenerate.reset_mock()
+            fake_llm.calls.clear()
+            fake_llm.script(bad_call, bad_call)
             with pytest.raises(AgentRecoveryExhausted) as caught:
                 await run()
 
-            assert mock_llm.agenerate.await_count == 2
-            first, retry = (
-                call.kwargs["prompt"].messages
-                for call in mock_llm.agenerate.call_args_list
-            )
+            assert len(fake_llm.calls) == 2
+            first, retry = (call.prompt.messages for call in fake_llm.calls)
             assert not any("invalid" in str(m.content) for m in first)
             assert any(
                 isinstance(m, UserMessage) and "invalid" in m.content for m in retry
@@ -95,19 +85,18 @@ class TestExecutorToolCallRecovery:
 
     @pytest.mark.asyncio
     async def test_streamed_repeated_bad_calls_raise_without_the_failed_text(
-        self, mock_llm
+        self, fake_llm
     ):
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(
-            [
-                *make_text_stream_chunks(["draft "])[:-1],
-                *make_tool_call_stream_chunks(
-                    [{"id": "c1", "name": "strict_weather", "args": {}}]
-                ),
-            ]
-        )
+        stream = [
+            *make_text_stream_chunks(["draft "])[:-1],
+            *make_tool_call_stream_chunks(
+                [{"id": "c1", "name": "strict_weather", "args": {}}]
+            ),
+        ]
+        fake_llm.script_stream(stream, stream)
         registry = ToolRegistry()
         registry.register(StrictWeatherTool())
-        ex = AgentExecutor(Agent(name="stuck", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="stuck", llm=fake_llm, tool_registry=registry))
         events: list = []
 
         with pytest.raises(AgentRecoveryExhausted):
@@ -115,14 +104,14 @@ class TestExecutorToolCallRecovery:
                 events.append(event)
 
         assert events == []
-        assert mock_llm.stream.call_count == 2
+        assert len(fake_llm.calls) == 2
 
     @pytest.mark.asyncio
     async def test_the_schema_recovery_error_of_the_agent_propagates_unchanged(
-        self, mock_llm, recorded_spans
+        self, fake_llm, recorded_spans
     ):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="not json")
-        agent = Agent(name="structured", llm=mock_llm, response_schema=Answer)
+        fake_llm.script(*[make_fake_llm_response(content="not json")] * 2)
+        agent = Agent(name="structured", llm=fake_llm, response_schema=Answer)
         ex = AgentExecutor(agent)
 
         with pytest.raises(AgentRecoveryExhausted) as caught:
@@ -130,40 +119,34 @@ class TestExecutorToolCallRecovery:
 
         assert caught.value.last_message is not None
         assert caught.value.last_message.text == "not json"
-        assert mock_llm.agenerate.await_count == 2
+        assert len(fake_llm.calls) == 2
         span = invoke_agent_span(recorded_spans)
         assert span.attributes["agent.exit_reason"] == "recovery_exhausted"
 
     @pytest.mark.asyncio
-    async def test_well_formed_calls_unaffected(self, mock_llm):
-        call_count = 0
-
-        async def gen(**kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return make_fake_llm_response(
-                    content="",
-                    tool_calls=[
-                        {
-                            "id": "c1",
-                            "name": "strict_weather",
-                            "args": {"location": "Paris"},
-                        }
-                    ],
-                )
-            return make_fake_llm_response(content="Sunny in Paris")
-
-        mock_llm.agenerate.side_effect = gen
+    async def test_well_formed_calls_unaffected(self, fake_llm):
+        fake_llm.script(
+            make_fake_llm_response(
+                content="",
+                tool_calls=[
+                    {
+                        "id": "c1",
+                        "name": "strict_weather",
+                        "args": {"location": "Paris"},
+                    }
+                ],
+            ),
+            make_fake_llm_response(content="Sunny in Paris"),
+        )
         registry = ToolRegistry()
         registry.register(StrictWeatherTool())
-        agent = Agent(name="fine", llm=mock_llm, tool_registry=registry)
+        agent = Agent(name="fine", llm=fake_llm, tool_registry=registry)
         ex = AgentExecutor(agent)
 
         result = await ex.run("Weather in Paris?")
 
         assert result == "Sunny in Paris"
-        assert call_count == 2
+        assert len(fake_llm.calls) == 2
 
 
 class _CountingTool(Tool):
@@ -208,7 +191,7 @@ def _recovery_registry() -> tuple[ToolRegistry, _CountingTool]:
 
 class TestExecutorCorrectiveRetryReuse:
     @pytest.mark.asyncio
-    async def test_a_reemitted_successful_call_does_not_run_again(self, mock_llm):
+    async def test_a_reemitted_successful_call_does_not_run_again(self, fake_llm):
         responses = [
             make_fake_llm_response(
                 content="",
@@ -223,9 +206,9 @@ class TestExecutorCorrectiveRetryReuse:
             ),
             make_fake_llm_response(content="done"),
         ]
-        mock_llm.agenerate.side_effect = lambda **kw: responses.pop(0)
+        fake_llm.script(*responses)
         registry, counting = _recovery_registry()
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         answer, history = await ex.run_with_messages([UserMessage(content="go")])
 
@@ -242,7 +225,7 @@ class TestExecutorCorrectiveRetryReuse:
         assert '"run": 1' in kept_results[1].content
 
     @pytest.mark.asyncio
-    async def test_a_call_that_failed_runs_again(self, mock_llm):
+    async def test_a_call_that_failed_runs_again(self, fake_llm):
         flaky_call = {"name": "flaky", "args": {}}
         responses = [
             make_fake_llm_response(
@@ -258,18 +241,18 @@ class TestExecutorCorrectiveRetryReuse:
             ),
             make_fake_llm_response(content="done"),
         ]
-        mock_llm.agenerate.side_effect = lambda **kw: responses.pop(0)
+        fake_llm.script(*responses)
         flaky = _FlakyTool()
         registry, _ = _recovery_registry()
         registry.register(flaky)
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         await ex.run("go")
 
         assert flaky.runs == 2
 
     @pytest.mark.asyncio
-    async def test_a_changed_call_runs_again(self, mock_llm):
+    async def test_a_changed_call_runs_again(self, fake_llm):
         responses = [
             make_fake_llm_response(
                 content="",
@@ -284,16 +267,16 @@ class TestExecutorCorrectiveRetryReuse:
             ),
             make_fake_llm_response(content="done"),
         ]
-        mock_llm.agenerate.side_effect = lambda **kw: responses.pop(0)
+        fake_llm.script(*responses)
         registry, counting = _recovery_registry()
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         await ex.run("go")
 
         assert counting.runs == 2
 
     @pytest.mark.asyncio
-    async def test_each_stored_result_is_reused_at_most_once(self, mock_llm):
+    async def test_each_stored_result_is_reused_at_most_once(self, fake_llm):
         responses = [
             make_fake_llm_response(
                 content="",
@@ -305,16 +288,16 @@ class TestExecutorCorrectiveRetryReuse:
             ),
             make_fake_llm_response(content="done"),
         ]
-        mock_llm.agenerate.side_effect = lambda **kw: responses.pop(0)
+        fake_llm.script(*responses)
         registry, counting = _recovery_registry()
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         await ex.run("go")
 
         assert counting.runs == 2
 
     @pytest.mark.asyncio
-    async def test_every_call_reused_runs_no_tool(self, mock_llm):
+    async def test_every_call_reused_runs_no_tool(self, fake_llm):
         responses = [
             make_fake_llm_response(
                 content="",
@@ -325,9 +308,9 @@ class TestExecutorCorrectiveRetryReuse:
             ),
             make_fake_llm_response(content="done"),
         ]
-        mock_llm.agenerate.side_effect = lambda **kw: responses.pop(0)
+        fake_llm.script(*responses)
         registry, counting = _recovery_registry()
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         answer, history = await ex.run_with_messages([UserMessage(content="go")])
 
@@ -342,7 +325,7 @@ class TestExecutorCorrectiveRetryReuse:
         assert not kept.is_error
 
     @pytest.mark.asyncio
-    async def test_a_call_with_malformed_arguments_is_never_reused(self, mock_llm):
+    async def test_a_call_with_malformed_arguments_is_never_reused(self, fake_llm):
         first = make_tool_call_stream_chunks(
             [{"id": "a1", "name": "counter", "args": {}}, {"id": "a2", **_INVALID_CALL}]
         )
@@ -358,9 +341,9 @@ class TestExecutorCorrectiveRetryReuse:
             StreamChunk(delta="", finish_reason=FinishReason.TOOL_CALL),
         ]
         attempts = [first, second, make_text_stream_chunks(["done"])]
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(attempts.pop(0))
+        fake_llm.script_stream(*attempts)
         registry, counting = _recovery_registry()
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         with pytest.raises(AgentRecoveryExhausted):
             [e async for e in ex.run_streaming("go")]
@@ -368,7 +351,7 @@ class TestExecutorCorrectiveRetryReuse:
         assert counting.runs == 1
 
     @pytest.mark.asyncio
-    async def test_streaming_reuses_the_call_and_emits_its_final_chunk(self, mock_llm):
+    async def test_streaming_reuses_the_call_and_emits_its_final_chunk(self, fake_llm):
         attempts = [
             make_tool_call_stream_chunks(
                 [{"id": "a1", **_VALID_CALL}, {"id": "a2", **_INVALID_CALL}]
@@ -381,9 +364,9 @@ class TestExecutorCorrectiveRetryReuse:
             ),
             make_text_stream_chunks(["done"]),
         ]
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(attempts.pop(0))
+        fake_llm.script_stream(*attempts)
         registry, counting = _recovery_registry()
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         events = [e async for e in ex.run_streaming("go")]
 
@@ -395,7 +378,7 @@ class TestExecutorCorrectiveRetryReuse:
         assert events[-1] == "done"
 
     @pytest.mark.asyncio
-    async def test_the_trace_counts_the_reused_call(self, mock_llm, recorded_spans):
+    async def test_the_trace_counts_the_reused_call(self, fake_llm, recorded_spans):
         responses = [
             make_fake_llm_response(
                 content="",
@@ -410,9 +393,9 @@ class TestExecutorCorrectiveRetryReuse:
             ),
             make_fake_llm_response(content="done"),
         ]
-        mock_llm.agenerate.side_effect = lambda **kw: responses.pop(0)
+        fake_llm.script(*responses)
         registry, _ = _recovery_registry()
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         await ex.run("go")
 
@@ -454,7 +437,7 @@ _CORRECTED_CALL = {**_INVALID_CALL, "args": {"location": "Paris"}}
 class TestExecutorCorrectiveRetryKeys:
     @pytest.mark.asyncio
     async def test_a_failed_call_reemitted_unchanged_keeps_its_first_key(
-        self, mock_llm
+        self, fake_llm
     ):
         responses = [
             make_fake_llm_response(
@@ -470,9 +453,9 @@ class TestExecutorCorrectiveRetryKeys:
             ),
             make_fake_llm_response(content="done"),
         ]
-        mock_llm.agenerate.side_effect = lambda **kw: responses.pop(0)
+        fake_llm.script(*responses)
         registry, keyed = _keyed_registry()
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         answer, history = await ex.run_with_messages([UserMessage(content="go")])
 
@@ -488,7 +471,7 @@ class TestExecutorCorrectiveRetryKeys:
 
     @pytest.mark.asyncio
     async def test_a_call_that_failed_validation_reemitted_unchanged_keeps_its_key(
-        self, mock_llm
+        self, fake_llm
     ):
         class _RejectingOnceTool(_KeyedTool):
             async def run(self, **kwargs):
@@ -510,8 +493,8 @@ class TestExecutorCorrectiveRetryKeys:
             ),
             make_fake_llm_response(content="done"),
         ]
-        mock_llm.agenerate.side_effect = lambda **kw: responses.pop(0)
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        fake_llm.script(*responses)
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         answer = await ex.run("go")
 
@@ -519,7 +502,7 @@ class TestExecutorCorrectiveRetryKeys:
         assert rejecting.keys == ["a1", "a1"]
 
     @pytest.mark.asyncio
-    async def test_a_malformed_call_does_not_take_a_failed_calls_key(self, mock_llm):
+    async def test_a_malformed_call_does_not_take_a_failed_calls_key(self, fake_llm):
         first = make_tool_call_stream_chunks(
             [
                 {"id": "a1", "name": "keyed", "args": {}},
@@ -545,9 +528,9 @@ class TestExecutorCorrectiveRetryKeys:
             StreamChunk(delta="", finish_reason=FinishReason.TOOL_CALL),
         ]
         attempts = [first, second, make_text_stream_chunks(["done"])]
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(attempts.pop(0))
+        fake_llm.script_stream(*attempts)
         registry, keyed = _keyed_registry()
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         with pytest.raises(AgentRecoveryExhausted):
             [e async for e in ex.run_streaming("go")]
@@ -555,7 +538,7 @@ class TestExecutorCorrectiveRetryKeys:
         assert keyed.keys[-1] == "a1"
 
     @pytest.mark.asyncio
-    async def test_streaming_keeps_the_first_key_of_a_failed_call(self, mock_llm):
+    async def test_streaming_keeps_the_first_key_of_a_failed_call(self, fake_llm):
         attempts = [
             make_tool_call_stream_chunks(
                 [{"id": "a1", **_KEYED_CALL}, {"id": "a2", **_INVALID_CALL}]
@@ -565,9 +548,9 @@ class TestExecutorCorrectiveRetryKeys:
             ),
             make_text_stream_chunks(["done"]),
         ]
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(attempts.pop(0))
+        fake_llm.script_stream(*attempts)
         registry, keyed = _keyed_registry()
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         events = [e async for e in ex.run_streaming("go")]
 
@@ -578,7 +561,7 @@ class TestExecutorCorrectiveRetryKeys:
         assert current_tool_call() is None
 
     @pytest.mark.asyncio
-    async def test_a_changed_or_new_call_gets_its_own_key(self, mock_llm):
+    async def test_a_changed_or_new_call_gets_its_own_key(self, fake_llm):
         responses = [
             make_fake_llm_response(
                 content="",
@@ -594,9 +577,9 @@ class TestExecutorCorrectiveRetryKeys:
             ),
             make_fake_llm_response(content="done"),
         ]
-        mock_llm.agenerate.side_effect = lambda **kw: responses.pop(0)
+        fake_llm.script(*responses)
         registry, keyed = _keyed_registry()
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         await ex.run("go")
 
@@ -604,7 +587,7 @@ class TestExecutorCorrectiveRetryKeys:
         assert sorted(keyed.keys[1:]) == ["b1", "b3"]
 
     @pytest.mark.asyncio
-    async def test_identical_failed_calls_map_one_to_one_to_their_keys(self, mock_llm):
+    async def test_identical_failed_calls_map_one_to_one_to_their_keys(self, fake_llm):
         responses = [
             make_fake_llm_response(
                 content="",
@@ -624,9 +607,9 @@ class TestExecutorCorrectiveRetryKeys:
             ),
             make_fake_llm_response(content="done"),
         ]
-        mock_llm.agenerate.side_effect = lambda **kw: responses.pop(0)
+        fake_llm.script(*responses)
         registry, keyed = _keyed_registry(failures=2)
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         await ex.run("go")
 
@@ -635,7 +618,7 @@ class TestExecutorCorrectiveRetryKeys:
 
     @pytest.mark.asyncio
     async def test_a_new_call_owning_the_failed_id_does_not_share_its_key(
-        self, mock_llm
+        self, fake_llm
     ):
         responses = [
             make_fake_llm_response(
@@ -652,9 +635,9 @@ class TestExecutorCorrectiveRetryKeys:
             ),
             make_fake_llm_response(content="done"),
         ]
-        mock_llm.agenerate.side_effect = lambda **kw: responses.pop(0)
+        fake_llm.script(*responses)
         registry, keyed = _keyed_registry()
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         assert await ex.run("go") == "done"
 
@@ -662,7 +645,7 @@ class TestExecutorCorrectiveRetryKeys:
 
     @pytest.mark.asyncio
     async def test_streaming_a_new_call_owning_the_failed_id_does_not_share_its_key(
-        self, mock_llm
+        self, fake_llm
     ):
         attempts = [
             make_tool_call_stream_chunks(
@@ -677,9 +660,9 @@ class TestExecutorCorrectiveRetryKeys:
             ),
             make_text_stream_chunks(["done"]),
         ]
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(attempts.pop(0))
+        fake_llm.script_stream(*attempts)
         registry, keyed = _keyed_registry()
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         events = [e async for e in ex.run_streaming("go")]
 
@@ -687,7 +670,7 @@ class TestExecutorCorrectiveRetryKeys:
         assert keyed.keys[1:] == ["a1", "b2"]
 
     @pytest.mark.asyncio
-    async def test_a_malformed_call_leaves_no_key_for_the_retry(self, mock_llm):
+    async def test_a_malformed_call_leaves_no_key_for_the_retry(self, fake_llm):
         first = [
             StreamChunk(
                 delta="",
@@ -705,9 +688,9 @@ class TestExecutorCorrectiveRetryKeys:
             make_tool_call_stream_chunks([{"id": "b1", "name": "keyed", "args": {}}]),
             make_text_stream_chunks(["done"]),
         ]
-        mock_llm.stream.side_effect = lambda **kw: make_fake_stream(attempts.pop(0))
+        fake_llm.script_stream(*attempts)
         registry, keyed = _keyed_registry()
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         events = [e async for e in ex.run_streaming("go")]
 
@@ -715,7 +698,7 @@ class TestExecutorCorrectiveRetryKeys:
         assert keyed.keys == ["a2", "a2"]
 
     @pytest.mark.asyncio
-    async def test_outside_the_corrective_retry_keys_are_the_call_ids(self, mock_llm):
+    async def test_outside_the_corrective_retry_keys_are_the_call_ids(self, fake_llm):
         responses = [
             make_fake_llm_response(
                 content="", tool_calls=[{"id": "a1", **_KEYED_CALL}]
@@ -725,9 +708,9 @@ class TestExecutorCorrectiveRetryKeys:
             ),
             make_fake_llm_response(content="done"),
         ]
-        mock_llm.agenerate.side_effect = lambda **kw: responses.pop(0)
+        fake_llm.script(*responses)
         registry, keyed = _keyed_registry()
-        ex = AgentExecutor(Agent(name="a", llm=mock_llm, tool_registry=registry))
+        ex = AgentExecutor(Agent(name="a", llm=fake_llm, tool_registry=registry))
 
         await ex.run("go")
 

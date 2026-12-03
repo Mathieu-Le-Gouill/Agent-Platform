@@ -10,9 +10,9 @@ from tests.helpers import make_fake_llm_response
 
 class TestHandoffNode:
     @pytest.mark.asyncio
-    async def test_runs_agent_and_stamps_active_agent(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="handled")
-        agent = Agent(name="specialist", llm=mock_llm)
+    async def test_runs_agent_and_stamps_active_agent(self, fake_llm):
+        fake_llm.script(make_fake_llm_response(content="handled"))
+        agent = Agent(name="specialist", llm=fake_llm)
         node = handoff_node(agent)
 
         state = HandoffState(messages=[UserMessage(content="hi")])
@@ -22,10 +22,10 @@ class TestHandoffNode:
         assert new_state.messages[-1].text == "handled"
 
     @pytest.mark.asyncio
-    async def test_second_handoff_overwrites_active_agent(self, mock_llm):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="ok")
-        agent_a = Agent(name="agent_a", llm=mock_llm)
-        agent_b = Agent(name="agent_b", llm=mock_llm)
+    async def test_second_handoff_overwrites_active_agent(self, fake_llm):
+        fake_llm.script(*[make_fake_llm_response(content="ok")] * 2)
+        agent_a = Agent(name="agent_a", llm=fake_llm)
+        agent_b = Agent(name="agent_b", llm=fake_llm)
 
         state = HandoffState(messages=[UserMessage(content="hi")])
         state = await handoff_node(agent_a)(state)
@@ -34,9 +34,9 @@ class TestHandoffNode:
         assert state.active_agent == "agent_b"
 
     @pytest.mark.asyncio
-    async def test_records_the_agent_it_handed_to(self, mock_llm, recorded_spans):
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="handled")
-        node = handoff_node(Agent(name="specialist", llm=mock_llm))
+    async def test_records_the_agent_it_handed_to(self, fake_llm, recorded_spans):
+        fake_llm.script(make_fake_llm_response(content="handled"))
+        node = handoff_node(Agent(name="specialist", llm=fake_llm))
 
         with observe(WorkflowNode(node="delegate")):
             await node(HandoffState(messages=[UserMessage(content="hi")]))
