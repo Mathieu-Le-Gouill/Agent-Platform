@@ -18,8 +18,7 @@ class BaseWebSearchProvider(ABC, Generic[ConfigT]):
 
     The filter checks the publication date the source states, not the
     snippet's content: a page edited after that date, or one that states a
-    false date, still passes. Strict point-in-time work needs archived
-    snapshots, not a live search.
+    false date, still passes. A live search reads today's index.
     """
 
     def search(

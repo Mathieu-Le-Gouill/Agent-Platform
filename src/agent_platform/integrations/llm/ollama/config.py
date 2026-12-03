@@ -27,8 +27,9 @@ class OllamaGenerationConfig(GenerationConfig):
     expected_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     """The weights `model` must resolve to on the server: the full 64-hex `digest`
     `/api/tags` lists for it, not the 12-char ID `ollama list` prints. A tag can be
-    re-pulled to new weights, so a call fails with `ConfigError` when it differs.
-    Checked against `/api/tags` before every call; never sent to the server."""
+    re-pulled to new weights, so a call fails with `LLMServedModelMismatchError` when
+    it differs (a missing model stays a `ConfigError`). Checked against `/api/tags`
+    before every call; never sent to the server."""
 
 
 # sources: https://github.com/ollama/ollama/blob/main/docs/api.md

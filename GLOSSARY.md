@@ -25,7 +25,7 @@ The `"<provider>:<model>"` text that names both which Provider to use and which 
 _Avoid_: Model id, model name (for the combined form)
 
 **Pinned Model**:
-An exact model version, with its training cut-off and release date, that an LLM call is restricted to.
+An exact model version, optionally bound to a weights digest, that an LLM call is restricted to.
 _Avoid_: Model alias
 
 **Served Model**:
@@ -41,7 +41,7 @@ Answering an LLM call from its Call Record without calling a model.
 _Avoid_: Cache, mock
 
 **Clock**:
-The injected source of "now" (`core/clock.py`), so a caller can fix the time for a replay or a backtest.
+The injected source of "now" (`core/clock.py`), so a caller can fix the time, e.g. for a replay or a test.
 _Avoid_: Timer, time provider
 
 **LLM Task**:
@@ -144,6 +144,10 @@ _Avoid_: Session, snapshot, Checkpoint (reserved for Workflow Runs)
 **Format Version**:
 The number a saved record carries to say which shape its content has, so a newer release can still read older records and an older one refuses newer records instead of misreading them.
 _Avoid_: Schema version, revision
+
+**Stored Format**:
+Data a caller persists and reads back with a later release: Call Records under a hash scheme, Conversation Records and workflow Checkpoints. It changes only through a new hash scheme or a Format Version bump.
+_Avoid_: Persisted schema, serialization format, wire format
 
 **Usage**:
 What model, embedding and tool calls consumed: billed tokens (cached input and reasoning included), model responses (requests), Tool Calls, and the input tokens of embedding calls, counted apart from the model's. Its cost is the money estimate of those tokens, priced with the model each call requested.

@@ -4,7 +4,8 @@ import httpx
 import openai
 import pytest
 
-from agent_platform.core.errors import PlatformError, ProviderError
+from agent_platform.core.errors import ConfigError, PlatformError, ProviderError
+from agent_platform.core.interfaces.llm.errors import LLMServedModelMismatchError
 from agent_platform.core.interfaces.llm.fallback import (
     FallbackEntry,
     FallbackLLMProvider,
@@ -44,9 +45,12 @@ class TestConstruction:
             FallbackLLMProvider([])
 
 
-@pytest.fixture(params=["usage_limit", "unpriced_model"])
+@pytest.fixture(params=["usage_limit", "unpriced_model", "served_model_mismatch"])
 def caller_error(request) -> PlatformError:
-    """An error the caller owns: another entry would hit it too."""
+    """An error the chain must not hide: another entry would hit it too, or
+    falling through would mask a pin violation."""
+    if request.param == "served_model_mismatch":
+        return LLMServedModelMismatchError("served another model")
     if request.param == "usage_limit":
         return UsageLimitExceeded(
             "limit", scope="run", limit_name="request_limit", limit=1, usage=Usage()
@@ -120,6 +124,27 @@ class TestCallerErrorIsNotFallenThrough:
 
         assert caught.value is error
         secondary.stream.assert_not_called()
+
+
+class TestMissingModelFallsThrough:
+    async def test_a_model_not_found_on_the_first_entry_is_answered_by_the_second(
+        self, prompt
+    ):
+        primary, secondary = _mock_provider(), _mock_provider()
+        primary.agenerate.side_effect = ConfigError(
+            "model not found", code="llm_model_not_found"
+        )
+        secondary.agenerate.return_value = make_fake_llm_response("secondary")
+        chain = FallbackLLMProvider(
+            [
+                FallbackEntry(provider=primary, model="model-a"),
+                FallbackEntry(provider=secondary, model="model-b"),
+            ]
+        )
+
+        result = await chain.agenerate(prompt)
+
+        assert result.message.text == "secondary"
 
 
 class TestAgenerate:

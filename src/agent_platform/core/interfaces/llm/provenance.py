@@ -4,10 +4,9 @@ import hashlib
 import json
 import math
 from collections.abc import Iterable, Sequence
-from datetime import date
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator
 from pydantic_core import to_jsonable_python
 
 from agent_platform.core.errors import ConfigError, ValidationError
@@ -20,6 +19,7 @@ from agent_platform.core.schemas.message import BaseMessage, Prompt
 
 __all__ = [
     "PinnedModel",
+    "WeightsDigestConfig",
     "CallRecord",
     "CallRecorder",
     "CallRecordSource",
@@ -35,13 +35,20 @@ _CALLER_SIDE_DOCUMENT_FIELDS = frozenset({"id", "metadata", "source"})
 _TRANSPORT_FIELDS = frozenset({"timeout", "max_retries"})
 
 
+@runtime_checkable
+class WeightsDigestConfig(Protocol):
+    expected_digest: str | None
+
+
 class PinnedModel(BaseModel, frozen=True):
-    """An exact model version with its training cut-off and release date: what
-    a downstream system needs to know which data the model could have seen."""
+    """An exact model version, optionally bound to a weights digest, that an
+    LLM call is restricted to."""
 
     version: str
-    training_cutoff: date
-    release_date: date
+    weights_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    """The 64-hex digest of the weights `version` must resolve to. Only a
+    provider that checks weights (its config is a `WeightsDigestConfig`) can
+    serve a call under this pin; `resolve_pinned_config` refuses any other."""
 
     @field_validator("version")
     @classmethod
@@ -51,12 +58,6 @@ class PinnedModel(BaseModel, frozen=True):
         if "latest" in value.lower():
             raise ValueError(f"{value!r} is an alias, not a pinned version")
         return value
-
-    @model_validator(mode="after")
-    def _cutoff_precedes_release(self) -> PinnedModel:
-        if self.training_cutoff > self.release_date:
-            raise ValueError("training_cutoff must not be after release_date")
-        return self
 
 
 class CallRecord(BaseModel, frozen=True):
@@ -152,7 +153,24 @@ def resolve_pinned_config(
     config: GenerationConfigT | None, pinned: PinnedModel
 ) -> GenerationConfig:
     """Bind a call to the pinned version. A config naming another model is an
-    error, never silently overridden."""
+    error, never silently overridden. A pinned weights digest must come back
+    as the config's own `expected_digest`: a config without one, or with
+    another, is an error too, never filled in."""
+    resolved = _bind_version(config, pinned)
+    if pinned.weights_digest is not None:
+        if (
+            not isinstance(resolved, WeightsDigestConfig)
+            or resolved.expected_digest != pinned.weights_digest
+        ):
+            raise ConfigError(
+                "pinned weights_digest needs a config whose expected_digest equals it"
+            )
+    return resolved
+
+
+def _bind_version(
+    config: GenerationConfigT | None, pinned: PinnedModel
+) -> GenerationConfig:
     if config is None:
         return GenerationConfig(model=pinned.version)
     if config.model == "":

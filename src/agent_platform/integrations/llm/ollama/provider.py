@@ -16,6 +16,7 @@ from agent_platform.core.credentials import (
 )
 from agent_platform.core.errors import ConfigError
 from agent_platform.core.interfaces.llm.config import GenerationConfig
+from agent_platform.core.interfaces.llm.errors import LLMServedModelMismatchError
 from agent_platform.core.interfaces.llm.response import (
     LLMResponse,
     StreamChunk,
@@ -224,7 +225,11 @@ class OllamaLLM(
 
 
 def _check_digest(listing: ListResponse, model: str, expected: str) -> None:
-    """Raise `ConfigError` unless the server lists `model` at the `expected` digest.
+    """Raise unless the server lists `model` at the `expected` digest.
+
+    A missing model is a `ConfigError` (an availability failure); a listed model
+    with other weights is an `LLMServedModelMismatchError`, which a fallback
+    chain does not skip past.
 
     The host stays out of the message: a base URL may embed credentials.
     """
@@ -237,7 +242,7 @@ def _check_digest(listing: ListResponse, model: str, expected: str) -> None:
             code="llm_model_not_found",
         )
     if listed[model] != expected:
-        raise ConfigError(
+        raise LLMServedModelMismatchError(
             f"ollama model {model!r} has digest {listed[model]!r}, "
             f"expected {expected!r}",
             code="llm_model_digest_mismatch",

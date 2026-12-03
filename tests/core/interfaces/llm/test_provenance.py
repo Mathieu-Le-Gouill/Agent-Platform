@@ -1,5 +1,4 @@
 import hashlib
-from datetime import date
 
 import pytest
 from pydantic import BaseModel, ValidationError
@@ -28,6 +27,7 @@ from agent_platform.core.schemas.message import (
     UserMessage,
 )
 from agent_platform.core.schemas.token import TokenUsage
+from agent_platform.integrations.llm.ollama.config import OllamaGenerationConfig
 from tests.helpers import make_fake_llm_response
 
 # Pinned on purpose: if this changes, stored Call Records stop replaying.
@@ -48,12 +48,14 @@ class _Tool:
         self.input_schema = schema
 
 
-def _pinned(version: str = "model-2025-01-01") -> PinnedModel:
-    return PinnedModel(
-        version=version,
-        training_cutoff=date(2024, 6, 1),
-        release_date=date(2025, 1, 1),
-    )
+_DIGEST = "a" * 64
+_OTHER_DIGEST = "b" * 64
+
+
+def _pinned(
+    version: str = "model-2025-01-01", weights_digest: str | None = None
+) -> PinnedModel:
+    return PinnedModel(version=version, weights_digest=weights_digest)
 
 
 def _hash(
@@ -82,13 +84,30 @@ class TestPinnedModel:
         with pytest.raises(ValidationError):
             _pinned(version)
 
-    def test_rejects_cutoff_after_release(self):
-        with pytest.raises(ValidationError, match="training_cutoff"):
-            PinnedModel(
-                version="m-1",
-                training_cutoff=date(2025, 2, 1),
-                release_date=date(2025, 1, 1),
-            )
+    def test_weights_digest_defaults_to_none(self):
+        assert _pinned().weights_digest is None
+
+    def test_accepts_a_64_hex_weights_digest(self):
+        assert _pinned(weights_digest=_DIGEST).weights_digest == _DIGEST
+
+    @pytest.mark.parametrize(
+        "digest", ["a80c4f17acd5", f"sha256:{_DIGEST}", _DIGEST.upper(), ""]
+    )
+    def test_rejects_a_weights_digest_that_is_not_64_lowercase_hex(self, digest):
+        with pytest.raises(ValidationError):
+            _pinned(weights_digest=digest)
+
+    def test_ignores_the_date_fields_a_0_2_0_pin_carried(self):
+        pinned = PinnedModel.model_validate(
+            {
+                "version": "m-1",
+                "training_cutoff": "2024-06-01",
+                "release_date": "2025-01-01",
+            }
+        )
+
+        assert pinned == PinnedModel(version="m-1")
+        assert "training_cutoff" not in pinned.model_dump()
 
 
 class TestRequestHash:
@@ -324,6 +343,74 @@ class TestResolvePinnedConfig:
         assert "model-2025-01-01" in str(exc.value)
 
 
+class TestResolvePinnedConfigWithWeightsDigest:
+    def _pin(self) -> PinnedModel:
+        return _pinned(weights_digest=_DIGEST)
+
+    def test_no_config_raises_instead_of_dropping_the_pin(self):
+        with pytest.raises(ConfigError, match="expected_digest"):
+            resolve_pinned_config(None, self._pin())
+
+    def test_a_config_that_cannot_check_weights_raises(self):
+        with pytest.raises(ConfigError, match="expected_digest"):
+            resolve_pinned_config(
+                GenerationConfig(model="model-2025-01-01"), self._pin()
+            )
+
+    def test_a_different_expected_digest_raises(self):
+        config = OllamaGenerationConfig(
+            model="model-2025-01-01", expected_digest=_OTHER_DIGEST
+        )
+
+        with pytest.raises(ConfigError, match="expected_digest"):
+            resolve_pinned_config(config, self._pin())
+
+    def test_an_empty_model_with_a_different_digest_raises(self):
+        config = OllamaGenerationConfig(expected_digest=_OTHER_DIGEST)
+
+        with pytest.raises(ConfigError, match="expected_digest"):
+            resolve_pinned_config(config, self._pin())
+
+    def test_a_matching_digest_passes(self):
+        config = OllamaGenerationConfig(
+            model="model-2025-01-01", expected_digest=_DIGEST
+        )
+
+        assert resolve_pinned_config(config, self._pin()) is config
+
+    def test_a_matching_digest_with_an_empty_model_fills_the_model(self):
+        config = OllamaGenerationConfig(expected_digest=_DIGEST)
+
+        resolved = resolve_pinned_config(config, self._pin())
+
+        assert resolved.model == "model-2025-01-01"
+
+    def test_without_a_digest_pin_the_config_digest_is_not_checked(self):
+        config = OllamaGenerationConfig(
+            model="model-2025-01-01", expected_digest=_OTHER_DIGEST
+        )
+
+        assert resolve_pinned_config(config, _pinned()) is config
+
+
+class TestExpectedDigestInTheRequest:
+    def test_an_ollama_config_puts_expected_digest_in_the_canonical_request(self):
+        config = OllamaGenerationConfig(model="m", expected_digest=_DIGEST)
+
+        canonical = canonical_request(Prompt.build(user="hi"), config, None)
+
+        assert canonical["config"]["expected_digest"] == _DIGEST
+
+    def test_a_different_digest_changes_the_request_hash(self):
+        prompt = Prompt.build(user="hi")
+
+        assert _hash(
+            prompt, OllamaGenerationConfig(model="m", expected_digest=_DIGEST)
+        ) != _hash(
+            prompt, OllamaGenerationConfig(model="m", expected_digest=_OTHER_DIGEST)
+        )
+
+
 class TestInMemoryCallRecords:
     def _record(self) -> CallRecord:
         prompt = Prompt.build(user="hi")
@@ -393,6 +480,24 @@ class TestCallRecord:
 
         assert restored.is_intact()
         assert restored.request_hash == record.request_hash
+
+    def test_a_record_without_weights_digest_still_validates_and_is_intact(self):
+        payload = self._record().model_dump(mode="json")
+        del payload["pinned"]["weights_digest"]
+
+        restored = CallRecord.model_validate(payload)
+
+        assert restored.pinned.weights_digest is None
+        assert restored.is_intact()
+
+    def test_the_weights_digest_is_not_part_of_the_hashes(self):
+        record = self._record()
+        pinned = record.pinned.model_copy(update={"weights_digest": _DIGEST})
+
+        with_digest = record.model_copy(update={"pinned": pinned})
+
+        assert with_digest.is_intact()
+        assert with_digest.request_hash == record.request_hash
 
     def test_edited_request_is_not_intact(self):
         record = self._record()

@@ -1,4 +1,3 @@
-from datetime import date
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -16,13 +15,10 @@ from agent_platform.core.interfaces.llm.provenance import (
 from agent_platform.core.interfaces.llm.recording import RecordingLLMProvider
 from agent_platform.core.interfaces.llm.replay import ReplayLLMProvider
 from agent_platform.core.schemas.message import AssistantMessage, Prompt
+from agent_platform.integrations.llm.ollama.config import OllamaGenerationConfig
 from tests.helpers import make_fake_llm_response
 
-PINNED = PinnedModel(
-    version="model-2025-01-01",
-    training_cutoff=date(2024, 6, 1),
-    release_date=date(2025, 1, 1),
-)
+PINNED = PinnedModel(version="model-2025-01-01")
 
 
 def _recorded(records: InMemoryCallRecords) -> None:
@@ -129,11 +125,7 @@ class TestReplay:
             replay.generate(Prompt.build(system="s", user="hi"))
 
     def test_record_from_other_pinned_version_raises(self, records):
-        other = PinnedModel(
-            version="model-2025-06-01",
-            training_cutoff=date(2025, 1, 1),
-            release_date=date(2025, 6, 1),
-        )
+        other = PinnedModel(version="model-2025-06-01")
         replay = ReplayLLMProvider(records, other)
 
         with pytest.raises(ConfigError):
@@ -146,11 +138,7 @@ class TestReplay:
         record = _stored(records)
         relabelled = record.model_copy(
             update={
-                "pinned": PinnedModel(
-                    version="model-2024-01-01",
-                    training_cutoff=date(2023, 6, 1),
-                    release_date=date(2024, 1, 1),
-                )
+                "pinned": PinnedModel(version="model-2024-01-01"),
             }
         )
         source = MagicMock()
@@ -159,6 +147,70 @@ class TestReplay:
 
         with pytest.raises(LLMReplayMissError, match="pinned"):
             replay.generate(Prompt.build(system="s", user="hi"))
+
+    def test_record_with_another_weights_digest_raises(self):
+        config = OllamaGenerationConfig(expected_digest="b" * 64)
+        inner = MagicMock()
+        inner.generate.return_value = make_fake_llm_response("answer").model_copy(
+            update={"model": PINNED.version}
+        )
+        recorder = MagicMock()
+        RecordingLLMProvider(
+            inner, PINNED.model_copy(update={"weights_digest": "b" * 64}), recorder
+        ).generate(Prompt.build(system="s", user="hi"), config)
+        record = recorder.record.call_args.args[0]
+        relabelled = record.model_copy(
+            update={
+                "pinned": record.pinned.model_copy(update={"weights_digest": "a" * 64})
+            }
+        )
+        source = MagicMock()
+        source.get.return_value = relabelled
+        replay = ReplayLLMProvider(
+            source, PINNED.model_copy(update={"weights_digest": "b" * 64})
+        )
+
+        with pytest.raises(LLMReplayMissError, match="weights"):
+            replay.generate(Prompt.build(system="s", user="hi"), config)
+
+    def test_record_without_a_weights_digest_is_refused_under_a_digest_pin(self):
+        digest_pin = PINNED.model_copy(update={"weights_digest": "a" * 64})
+        config = OllamaGenerationConfig(model=PINNED.version, expected_digest="a" * 64)
+        inner = MagicMock()
+        inner.generate.return_value = make_fake_llm_response("answer").model_copy(
+            update={"model": PINNED.version}
+        )
+        store = InMemoryCallRecords()
+        RecordingLLMProvider(inner, PINNED, store).generate(
+            Prompt.build(system="s", user="hi"), config
+        )
+        replay = ReplayLLMProvider(store, digest_pin)
+
+        with pytest.raises(LLMReplayMissError, match="weights"):
+            replay.generate(Prompt.build(system="s", user="hi"), config)
+
+    def test_old_record_without_the_field_replays_under_a_pin_without_a_digest(
+        self, records
+    ):
+        payload = _stored(records).model_dump(mode="json")
+        del payload["pinned"]["weights_digest"]
+        old = CallRecord.model_validate(payload)
+        replay = ReplayLLMProvider(InMemoryCallRecords([old]), PINNED)
+
+        response = replay.generate(Prompt.build(system="s", user="hi"))
+
+        assert response.message.text == "answer"
+
+    def test_a_0_2_0_record_with_the_date_fields_still_replays(self, records):
+        payload = _stored(records).model_dump(mode="json")
+        payload["pinned"]["training_cutoff"] = "2024-06-01"
+        payload["pinned"]["release_date"] = "2025-01-01"
+        old = CallRecord.model_validate(payload)
+        replay = ReplayLLMProvider(InMemoryCallRecords([old]), PINNED)
+
+        response = replay.generate(Prompt.build(system="s", user="hi"))
+
+        assert response.message.text == "answer"
 
     def test_record_served_model_differing_from_pin_raises(self, records):
         record = _stored(records)
