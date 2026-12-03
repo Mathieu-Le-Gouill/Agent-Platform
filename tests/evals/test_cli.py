@@ -8,6 +8,13 @@ from agent_platform.evals.errors import EvalDatasetError
 from agent_platform.evals.schemas import EvalReport, EvalResult
 
 
+@pytest.fixture(autouse=True)
+def _no_datasets_download_count(monkeypatch):
+    # `datasets.load_dataset("json", ...)` HEADs an S3 download counter on every
+    # call; turning it off keeps the real loader without network access.
+    monkeypatch.setattr("datasets.config.HF_UPDATE_DOWNLOAD_COUNTS", False)
+
+
 class TestBuildArgParser:
     def test_defaults(self):
         args = cli.build_arg_parser().parse_args(["data.jsonl"])

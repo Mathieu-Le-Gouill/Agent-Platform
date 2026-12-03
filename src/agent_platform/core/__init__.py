@@ -7,11 +7,12 @@ from agent_platform.core.errors import (
     NotFoundError,
     PlatformError,
     ProviderError,
+    RecordFormatError,
+    UnsupportedFormatVersionError,
     ValidationError,
-    catch_noraise,
     error_logged,
 )
-from agent_platform.core.retry import with_retry
+from agent_platform.core.retry import retry_async, retry_sync, with_retry
 from agent_platform.core.schemas import (
     AssistantMessage,
     AudioBlock,
@@ -27,6 +28,7 @@ from agent_platform.core.schemas import (
     Cluster,
     ContentBlock,
     ContentMessage,
+    ConversationRecord,
     DataType,
     Dimensions,
     Document,
@@ -65,8 +67,22 @@ from agent_platform.core.schemas import (
     VideoFormat,
     model_schema,
 )
+from agent_platform.core.usage import (
+    UnpricedModelError,
+    Usage,
+    UsageLimitExceeded,
+    UsageLimits,
+    UsageTally,
+    usage_budget,
+)
 
 __all__ = [
+    "UnpricedModelError",
+    "Usage",
+    "UsageLimitExceeded",
+    "UsageLimits",
+    "UsageTally",
+    "usage_budget",
     "Entity",
     "Timestamped",
     "PlatformError",
@@ -75,9 +91,12 @@ __all__ = [
     "NotFoundError",
     "ValidationError",
     "MissingCredentialError",
+    "RecordFormatError",
+    "UnsupportedFormatVersionError",
     "error_logged",
     "with_retry",
-    "catch_noraise",
+    "retry_async",
+    "retry_sync",
     "ClientOptions",
     "Credentials",
     "Document",
@@ -126,6 +145,7 @@ __all__ = [
     "Message",
     "Utterance",
     "Transcript",
+    "ConversationRecord",
     "ClassificationPrediction",
     "ClassificationResult",
     "ClassificationResponse",

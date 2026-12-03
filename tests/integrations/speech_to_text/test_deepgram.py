@@ -4,16 +4,23 @@ import pytest
 
 pytest.importorskip("deepgram")
 
-from agent_platform.core.errors import MissingCredentialError, ProviderError
+from agent_platform.core.errors import (
+    MissingCredentialError,
+    ProviderError,
+    ValidationError,
+)
 from agent_platform.core.schemas.chunk import AudioChunk
 from agent_platform.core.schemas.conversation import Utterance
-from agent_platform.core.schemas.enums import AudioFormat, Language
+from agent_platform.core.schemas.enums import AudioFormat, DataType, Language
 from agent_platform.integrations.credentials import DeepgramCredentials
 from agent_platform.integrations.speech_to_text.deepgram.config import DeepgramConfig
 from agent_platform.integrations.speech_to_text.deepgram.mappers import (
     parse_deepgram_result as _parse_deepgram_result,
 )
-from agent_platform.integrations.speech_to_text.deepgram.provider import DeepgramSTT
+from agent_platform.integrations.speech_to_text.deepgram.provider import (
+    DEFAULT_STT_TIMEOUT_SECONDS,
+    DeepgramSTT,
+)
 from agent_platform.integrations.speech_to_text.language import (
     parse_language as _parse_language,
 )
@@ -161,21 +168,21 @@ class TestDeepgramApiKey:
 
 
 class TestDeepgramClientOptions:
-    def test_default_max_retries_and_no_timeout(self, mocker):
+    def test_default_timeout_and_sdk_retries_off(self, mocker):
         mock_client_cls = mocker.patch("deepgram.AsyncDeepgramClient", autospec=False)
         stt = DeepgramSTT(DeepgramCredentials(api_key="secret"))
         stt._build_client(DeepgramConfig(max_retries=None))
         _, kwargs = mock_client_cls.call_args
-        assert kwargs["max_retries"] == 3
-        assert kwargs["timeout"] is None
+        assert kwargs["max_retries"] == 0
+        assert kwargs["timeout"] == DEFAULT_STT_TIMEOUT_SECONDS == 300.0
 
-    def test_explicit_timeout_and_retries_forwarded(self, mocker):
+    def test_explicit_timeout_forwarded_and_sdk_retries_off(self, mocker):
         mock_client_cls = mocker.patch("deepgram.AsyncDeepgramClient", autospec=False)
         stt = DeepgramSTT(DeepgramCredentials(api_key="secret"))
         stt._build_client(DeepgramConfig(timeout=15.0, max_retries=5))
         _, kwargs = mock_client_cls.call_args
         assert kwargs["timeout"] == 15.0
-        assert kwargs["max_retries"] == 5
+        assert kwargs["max_retries"] == 0
 
     def test_client_options_fallback(self, mocker):
         from agent_platform.core.credentials import ClientOptions
@@ -188,10 +195,10 @@ class TestDeepgramClientOptions:
         stt._build_client(DeepgramConfig())
         _, kwargs = mock_client_cls.call_args
         assert kwargs["timeout"] == 60.0
-        assert kwargs["max_retries"] == 7
+        assert kwargs["max_retries"] == 0
 
 
-def _mock_response(channel_json: dict, language: str | None = "en"):
+def _mock_response(channel_json: dict, detected_language: str | None = None):
     alt = MagicMock()
     alt.words = channel_json.get("words")
     alt.paragraphs = (
@@ -205,9 +212,9 @@ def _mock_response(channel_json: dict, language: str | None = "en"):
             pass
     channel = MagicMock()
     channel.alternatives = [alt]
+    channel.detected_language = detected_language
     results = MagicMock()
     results.channels = [channel]
-    results.language = language
     response = MagicMock()
     response.results = results
     return response
@@ -281,6 +288,33 @@ class TestDeepgramTranscribe:
 
         _, kwargs = mock_client.listen.v1.media.transcribe_file.call_args
         assert "language" not in kwargs
+
+    @pytest.mark.parametrize(
+        ("detected", "configured", "expected"),
+        [
+            ("fr", None, Language.FR),
+            (None, "de", Language.GE),
+            (None, None, Language.EN),
+        ],
+        ids=["detected", "configured", "default"],
+    )
+    async def test_language_read_from_channel_detection(
+        self, mocker, detected, configured, expected
+    ):
+        stt = DeepgramSTT(DeepgramCredentials(api_key="key"))
+        response = _mock_response(
+            {"words": None, "paragraph_text": "hi"}, detected_language=detected
+        )
+        mock_client = MagicMock()
+        mock_client.listen.v1.media.transcribe_file = AsyncMock(return_value=response)
+
+        mocker.patch.object(stt, "_build_client", return_value=mock_client)
+        transcript = await stt.transcribe(
+            _make_audio(),
+            DeepgramConfig(language=configured, detect_language=configured is None),
+        )
+
+        assert transcript.language == expected
 
     async def test_provider_exception_wrapped(self, mocker):
         stt = DeepgramSTT(DeepgramCredentials(api_key="key"))
@@ -395,3 +429,111 @@ class TestDeepgramStream:
         assert results == []
         _, kwargs = mock_client.listen.v1.connect.call_args
         assert kwargs["language"] == "es"
+
+    async def _connect_kwargs(self, mocker, frames):
+        stt = DeepgramSTT(DeepgramCredentials(api_key="key"))
+        socket = _FakeSocket([])
+        mock_client = MagicMock()
+        mock_client.listen.v1.connect = MagicMock(return_value=_FakeConnectCM(socket))
+        mocker.patch.object(stt, "_build_client", return_value=mock_client)
+
+        _ = [t async for t in stt.stream(self._frames(frames), DeepgramConfig())]
+
+        assert socket.sent == [frame.data for frame in frames]
+        return mock_client.listen.v1.connect.call_args.kwargs
+
+    @pytest.mark.parametrize(
+        ("dtype", "encoding"),
+        [(DataType.FLOAT32, "linear32"), (DataType.INT16, "linear16")],
+    )
+    async def test_raw_pcm_declares_encoding_sample_rate_and_channels(
+        self, mocker, dtype, encoding
+    ):
+        frames = [
+            AudioChunk(
+                data=b"\x00\x01" * 8,
+                dtype=dtype,
+                sample_rate=8000,
+                format=AudioFormat.PCM,
+            ),
+            AudioChunk(
+                data=b"\x02\x03" * 8,
+                dtype=dtype,
+                sample_rate=8000,
+                format=AudioFormat.PCM,
+            ),
+        ]
+
+        kwargs = await self._connect_kwargs(mocker, frames)
+
+        assert kwargs["encoding"] == encoding
+        assert kwargs["sample_rate"] == 8000
+        assert kwargs["channels"] == 1
+
+    @pytest.mark.parametrize(
+        "audio_format",
+        [f for f in AudioFormat if f not in (AudioFormat.PCM, AudioFormat.UNKNOWN)],
+    )
+    async def test_containerized_audio_declares_no_encoding(self, mocker, audio_format):
+        frames = [AudioChunk(data=b"\x00\x01" * 8, format=audio_format)]
+
+        kwargs = await self._connect_kwargs(mocker, frames)
+
+        assert "encoding" not in kwargs
+        assert "sample_rate" not in kwargs
+
+    async def test_pcm_is_trusted_even_when_bytes_look_like_a_header(self, mocker):
+        frames = [
+            AudioChunk(
+                data=b"RIFF\x24\x00\x00\x00WAVEfmt ",
+                dtype=DataType.INT16,
+                format=AudioFormat.PCM,
+            )
+        ]
+
+        kwargs = await self._connect_kwargs(mocker, frames)
+
+        assert kwargs["encoding"] == "linear16"
+
+    async def test_unknown_format_is_rejected_before_connecting(self, mocker):
+        stt = DeepgramSTT(DeepgramCredentials(api_key="key"))
+        mock_client = MagicMock()
+        mocker.patch.object(stt, "_build_client", return_value=mock_client)
+        frames = [AudioChunk(data=b"RIFF\x24\x00\x00\x00WAVEfmt ")]
+
+        with pytest.raises(ValidationError, match="AudioFormat.PCM"):
+            _ = [t async for t in stt.stream(self._frames(frames), DeepgramConfig())]
+
+        mock_client.listen.v1.connect.assert_not_called()
+
+    async def test_empty_stream_opens_no_socket(self, mocker):
+        stt = DeepgramSTT(DeepgramCredentials(api_key="key"))
+        build_client = mocker.patch.object(stt, "_build_client")
+
+        results = [t async for t in stt.stream(self._frames([]), DeepgramConfig())]
+
+        assert results == []
+        build_client.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "chunk",
+        [
+            AudioChunk(data=b"\x00\x01", dtype=DataType.INT8, format=AudioFormat.PCM),
+            AudioChunk(
+                data=b"\x00\x01" * 4,
+                dtype=DataType.INT16,
+                channels=2,
+                format=AudioFormat.PCM,
+            ),
+        ],
+        ids=["int8", "stereo"],
+    )
+    async def test_unsupported_raw_audio_is_rejected(self, mocker, chunk):
+        stt = DeepgramSTT(DeepgramCredentials(api_key="key"))
+        mock_client = MagicMock()
+        mocker.patch.object(stt, "_build_client", return_value=mock_client)
+
+        with pytest.raises(ValidationError, match="Deepgram streaming"):
+            _ = [t async for t in stt.stream(self._frames([chunk]), DeepgramConfig())]
+
+        mock_client.listen.v1.connect.assert_not_called()

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 from typing import Any
 from uuid import uuid4
 
@@ -25,6 +24,8 @@ from agent_platform.core.schemas.message import (
 )
 from agent_platform.core.schemas.token import TokenUsage
 from agent_platform.integrations.llm._finish_reason import to_finish_reason
+from agent_platform.integrations.llm._generic_fields import warn_unsupported
+from agent_platform.integrations.llm._media import image_base64
 from agent_platform.integrations.llm.ollama.config import OllamaGenerationConfig
 
 __all__ = [
@@ -47,9 +48,9 @@ def message_content(m: ContentMessage) -> tuple[str, list[str]]:
                 text_parts.append(block.text)
             case ImageBlock():
                 if isinstance(block.image, str):
-                    images.append(block.image)
+                    images.append(_raw_base64(block.image))
                 else:
-                    images.append(base64.b64encode(block.image.content).decode())
+                    images.append(image_base64(block.image))
             case AudioBlock():
                 raise ProviderError("Ollama does not support audio content blocks")
 
@@ -94,7 +95,14 @@ def to_native_messages(prompt: Prompt) -> list[dict[str, Any]]:
     return result
 
 
-def to_native_params(config: OllamaGenerationConfig) -> dict[str, Any]:
+def to_native_params(
+    config: OllamaGenerationConfig, *, has_tools: bool = False
+) -> dict[str, Any]:
+    if config.reasoning_effort is not None:
+        warn_unsupported("ollama", "reasoning_effort")
+    if config.parallel_tool_calls is not None and has_tools:
+        warn_unsupported("ollama", "parallel_tool_calls")
+
     options: dict[str, Any] = {}
     if config.temperature is not None:
         options["temperature"] = config.temperature
@@ -153,6 +161,17 @@ def from_native_response(response: ChatResponse, model: str) -> LLMResponse:
             input_tokens=response.prompt_eval_count or 0,
             output_tokens=response.eval_count or 0,
         ),
-        model=model,
+        model=response.model or model,
         finish_reason=to_finish_reason(response.done_reason),
     )
+
+
+def _raw_base64(image: str) -> str:
+    """Strips the `data:<mime>;base64,` prefix of a data URL.
+
+    Ollama's `images` field takes bare base64, so a data URL sent as is
+    reaches the model as corrupt image data.
+    """
+    if image.startswith("data:") and ";base64," in image:
+        return image.split(";base64,", 1)[1]
+    return image

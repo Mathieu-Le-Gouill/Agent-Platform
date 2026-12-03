@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import base64
 import json
 from typing import Any
 
@@ -20,12 +19,13 @@ from agent_platform.core.schemas.message import (
     Prompt,
     SystemMessage,
     TextBlock,
-    ToolCall,
     ToolMessage,
     UserMessage,
 )
-from agent_platform.core.schemas.token import TokenUsage
-from agent_platform.integrations.llm._finish_reason import to_finish_reason
+from agent_platform.integrations.llm._chat_completions import from_chat_completion
+from agent_platform.integrations.llm._generic_fields import warn_unsupported
+from agent_platform.integrations.llm._json_schema import json_schema_name
+from agent_platform.integrations.llm._media import image_data_url
 from agent_platform.integrations.llm.huggingface.config import (
     HuggingFaceGenerationConfig,
 )
@@ -44,16 +44,11 @@ def block_to_native(block: ContentBlock) -> dict[str, Any]:
         case TextBlock():
             return {"type": "text", "text": block.text}
         case ImageBlock():
-            if isinstance(block.image, str):
-                url = block.image
-            else:
-                mime = (
-                    f"image/{block.image.format.value}"
-                    if block.image.format
-                    else "image/png"
-                )
-                data = base64.b64encode(block.image.content).decode()
-                url = f"data:{mime};base64,{data}"
+            url = (
+                block.image
+                if isinstance(block.image, str)
+                else image_data_url(block.image)
+            )
             return {"type": "image_url", "image_url": {"url": url}}
         case AudioBlock():
             raise ProviderError("Hugging Face does not support audio content blocks")
@@ -102,7 +97,14 @@ def to_native_messages(prompt: Prompt) -> list[dict[str, Any]]:
     return result
 
 
-def to_native_params(config: HuggingFaceGenerationConfig) -> dict[str, Any]:
+def to_native_params(
+    config: HuggingFaceGenerationConfig, *, has_tools: bool = False
+) -> dict[str, Any]:
+    if config.reasoning_effort is not None:
+        warn_unsupported("huggingface", "reasoning_effort")
+    if config.parallel_tool_calls is not None and has_tools:
+        warn_unsupported("huggingface", "parallel_tool_calls")
+
     params: dict[str, Any] = {}
     if config.temperature is not None:
         params["temperature"] = config.temperature
@@ -130,8 +132,9 @@ def to_native_params(config: HuggingFaceGenerationConfig) -> dict[str, Any]:
             params["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
-                    "name": "response",
+                    "name": json_schema_name(config.json_schema),
                     "schema": config.json_schema,
+                    "strict": True,
                 },
             }
 
@@ -158,26 +161,4 @@ def to_native_params(config: HuggingFaceGenerationConfig) -> dict[str, Any]:
 
 
 def from_native_response(response: ChatCompletionOutput, model: str) -> LLMResponse:
-    message = response.choices[0].message
-
-    tool_calls = [
-        ToolCall(
-            id=tc.id,
-            name=tc.function.name,
-            arguments=json.loads(tc.function.arguments),
-        )
-        for tc in (message.tool_calls or [])
-    ]
-
-    usage = response.usage
-
-    return LLMResponse(
-        message=AssistantMessage(content=message.content or "", tool_calls=tool_calls),
-        usage=TokenUsage(
-            input_tokens=usage.prompt_tokens if usage else 0,
-            output_tokens=usage.completion_tokens if usage else 0,
-        ),
-        model=model,
-        finish_reason=to_finish_reason(response.choices[0].finish_reason),
-        response_id=response.id,
-    )
+    return from_chat_completion(response, model)

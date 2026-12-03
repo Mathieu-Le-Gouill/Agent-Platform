@@ -18,6 +18,17 @@ class TestTokenUsageAggregator:
             input_tokens=13, output_tokens=6
         )
 
+    def test_restore_replaces_the_running_total(self):
+        aggregator = TokenUsageAggregator()
+        aggregator.record("conv-1", TokenUsage(input_tokens=10))
+
+        aggregator.restore("conv-1", TokenUsage(input_tokens=4, output_tokens=2))
+        aggregator.record("conv-1", TokenUsage(input_tokens=1))
+
+        assert aggregator.total_for("conv-1") == TokenUsage(
+            input_tokens=5, output_tokens=2
+        )
+
     def test_keys_are_independent(self):
         aggregator = TokenUsageAggregator()
 

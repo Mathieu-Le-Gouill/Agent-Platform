@@ -1,3 +1,5 @@
+import asyncio
+import contextvars
 import json
 import logging
 from dataclasses import dataclass
@@ -171,20 +173,56 @@ class TestEvents:
         }
 
 
+def everything_exported(span) -> str:
+    """Every attribute, event and status description of a span, as one string."""
+    events = [(e.name, dict(e.attributes or {})) for e in span.events]
+    return f"{dict(span.attributes)} {events} {span.status.description}"
+
+
 class TestErrors:
-    def test_a_raised_error_exports_level_error_and_the_error_type(self, exported):
+    def test_a_raised_error_exports_only_its_type_without_capture(self, exported):
         with pytest.raises(ValueError):
             with observe(ToolRun(tool_name="t")):
-                raise ValueError("boom")
+                raise ValueError("secret-text")
 
         span = exported.get("execute_tool")
         assert span.attributes[Attr.OBSERVATION_LEVEL] == "ERROR"
-        assert span.attributes[Attr.OBSERVATION_STATUS_MESSAGE] == "ValueError: boom"
+        assert span.attributes[Attr.OBSERVATION_STATUS_MESSAGE] == "ValueError"
+        assert metadata(span, "error.type") == "ValueError"
+        assert "secret-text" not in everything_exported(span)
+
+    def test_a_raised_error_exports_its_message_with_capture(
+        self, exported, monkeypatch
+    ):
+        monkeypatch.setenv("AGENT_PLATFORM_CAPTURE_CONTENT", "true")
+
+        with pytest.raises(ValueError):
+            with observe(ToolRun(tool_name="t")):
+                raise ValueError("secret-text")
+
+        span = exported.get("execute_tool")
+        assert span.attributes[Attr.OBSERVATION_LEVEL] == "ERROR"
+        assert (
+            span.attributes[Attr.OBSERVATION_STATUS_MESSAGE]
+            == "ValueError: secret-text"
+        )
         assert metadata(span, "error.type") == "ValueError"
 
-    def test_a_swallowed_error_exports_the_message_without_the_type_prefix(
-        self, exported
+    def test_a_swallowed_error_exports_only_its_type_without_capture(self, exported):
+        with observe(ToolRun(tool_name="t")) as run:
+            run.record_error(RuntimeError("secret-text"))
+
+        span = exported.get("execute_tool")
+        assert span.attributes[Attr.OBSERVATION_LEVEL] == "ERROR"
+        assert span.attributes[Attr.OBSERVATION_STATUS_MESSAGE] == "RuntimeError"
+        assert metadata(span, "error.type") == "RuntimeError"
+        assert "secret-text" not in everything_exported(span)
+
+    def test_a_swallowed_error_exports_the_message_with_capture(
+        self, exported, monkeypatch
     ):
+        monkeypatch.setenv("AGENT_PLATFORM_CAPTURE_CONTENT", "true")
+
         with observe(ToolRun(tool_name="t")) as run:
             run.record_error(RuntimeError("denied"))
 
@@ -192,6 +230,20 @@ class TestErrors:
         assert span.attributes[Attr.OBSERVATION_LEVEL] == "ERROR"
         assert span.attributes[Attr.OBSERVATION_STATUS_MESSAGE] == "denied"
         assert metadata(span, "error.type") == "RuntimeError"
+
+    def test_the_caller_still_receives_the_original_exception(self, exported):
+        original = ValueError("secret-text")
+
+        with pytest.raises(ValueError) as caught:
+            with observe(ToolRun(tool_name="t")):
+                raise original
+
+        assert caught.value is original
+
+    def test_cancellation_still_propagates(self, exported):
+        with pytest.raises(asyncio.CancelledError):
+            with observe(ToolRun(tool_name="t")):
+                raise asyncio.CancelledError()
 
 
 class TestPayloadContent:
@@ -207,7 +259,7 @@ class TestPayloadContent:
         assert json.loads(span.attributes[Attr.OBSERVATION_INPUT]) == {"q": "Paris"}
         assert span.attributes[Attr.OBSERVATION_OUTPUT] == "sunny"
 
-    def test_only_size_and_digest_are_exported_without_capture(self, exported):
+    def test_only_size_is_exported_without_capture(self, exported):
         with observe(ToolRun(tool_name="t", arguments={"q": "Paris"})) as run:
             run.result = "sunny"
 
@@ -215,6 +267,18 @@ class TestPayloadContent:
         assert Attr.OBSERVATION_INPUT not in span.attributes
         assert Attr.OBSERVATION_OUTPUT not in span.attributes
         assert metadata(span, "tool.arguments.size") > 0
+        assert metadata(span, "tool.result.size") > 0
+        digest_keys = [key for key in span.attributes if key.endswith(".digest")]
+        assert digest_keys == []
+
+    def test_digest_lands_in_metadata_when_capture_is_on(self, exported, monkeypatch):
+        monkeypatch.setenv("AGENT_PLATFORM_CAPTURE_CONTENT", "true")
+
+        with observe(ToolRun(tool_name="t", arguments={"q": "Paris"})) as run:
+            run.result = "sunny"
+
+        span = exported.get("execute_tool")
+        assert metadata(span, "tool.arguments.digest")
         assert metadata(span, "tool.result.digest")
 
 
@@ -245,6 +309,19 @@ class TestCurrentSpan:
 
         assert isinstance(span, NoOpSpan)
         assert span.trace_id is None
+
+    def test_a_span_closed_from_another_context_ends_and_unwinds(self, exported):
+        # The event loop's finalizer closes an abandoned async generator in a
+        # task of its own, so the block exits in a copy of the opening context.
+        opening = contextvars.copy_context()
+        block = observe(PipelineRun(name="p"))
+        opening.run(block.__enter__)
+        closing = opening.copy()
+
+        closing.run(block.__exit__, None, None, None)
+
+        assert isinstance(closing.run(current_span), NoOpSpan)
+        assert exported.get("pipeline") is not None
 
 
 class TestWithoutKeys:

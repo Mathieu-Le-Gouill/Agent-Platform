@@ -168,13 +168,13 @@ class TestTracedGuardrail:
         assert span.attributes["guardrail.stage"] == "output"
 
     async def test_agent_guardrails_are_traced_without_extra_wiring(
-        self, mock_llm, recorded_spans
+        self, fake_llm, recorded_spans
     ):
         from agent_platform.agents.agent import Agent
         from tests.helpers import make_fake_llm_response
 
-        mock_llm.agenerate.return_value = make_fake_llm_response(content="hi")
-        agent = Agent(name="test", llm=mock_llm, guardrails=[OutputNotEmptyGuardrail()])
+        fake_llm.script(make_fake_llm_response(content="hi"))
+        agent = Agent(name="test", llm=fake_llm, guardrails=[OutputNotEmptyGuardrail()])
 
         await agent.think([UserMessage(content="hi")])
 

@@ -1,3 +1,6 @@
+import pytest
+from pydantic import ValidationError
+
 from agent_platform.core.cost import ModelPricing, StaticPricingTable
 from agent_platform.core.schemas.token import TokenUsage
 
@@ -11,16 +14,16 @@ class TestStaticPricingTable:
 
         cost = table.cost_for("gpt-4o", usage)
 
-        assert cost == 0.005 * 2 + 0.015 * 1
+        assert cost == pytest.approx(0.005 * 2 + 0.015 * 1)
 
-    def test_cost_for_unknown_model_is_zero(self):
+    def test_an_unknown_model_has_no_price(self):
         table = StaticPricingTable({})
 
         cost = table.cost_for(
             "unknown", TokenUsage(input_tokens=1000, output_tokens=1000)
         )
 
-        assert cost == 0.0
+        assert cost is None
 
     def test_cost_for_zero_usage(self):
         table = StaticPricingTable(
@@ -28,3 +31,33 @@ class TestStaticPricingTable:
         )
 
         assert table.cost_for("m", TokenUsage.zero()) == 0.0
+
+
+class TestModelPricing:
+    def test_cached_input_is_priced_at_the_cache_rates(self):
+        pricing = ModelPricing(
+            input_per_1k=1.0,
+            output_per_1k=4.0,
+            cache_read_per_1k=0.1,
+            cache_write_per_1k=1.25,
+        )
+        usage = TokenUsage(
+            input_tokens=3000,
+            cache_read_tokens=1000,
+            cache_write_tokens=1000,
+            output_tokens=1000,
+        )
+
+        assert pricing.cost(usage) == pytest.approx(1.0 + 0.1 + 1.25 + 4.0)
+
+    def test_cache_rates_fall_back_to_the_input_rate(self):
+        pricing = ModelPricing(input_per_1k=1.0, output_per_1k=0.0)
+        usage = TokenUsage(
+            input_tokens=3000, cache_read_tokens=1000, cache_write_tokens=1000
+        )
+
+        assert pricing.cost(usage) == pytest.approx(3.0)
+
+    def test_a_negative_price_is_rejected(self):
+        with pytest.raises(ValidationError):
+            ModelPricing(input_per_1k=-1.0, output_per_1k=0.0)

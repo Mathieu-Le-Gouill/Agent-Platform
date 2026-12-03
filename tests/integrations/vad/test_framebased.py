@@ -10,8 +10,22 @@ from agent_platform.core.schemas.chunk import AudioChunk
 from agent_platform.core.schemas.enums import DataType
 from agent_platform.core.schemas.span import SampleSpan
 
+_SPEECH = b"\x01\x00"
+_SILENCE = b"\x00\x80"
+
 
 class _TestableVAD(FrameBasedVAD[VADConfig]):
+    def __init__(self) -> None:
+        self.prepared: list[VADConfig] = []
+
+    def _default_config(self) -> VADConfig:
+        return VADConfig(
+            speech_pad_ms=30, min_silence_duration_ms=100, min_speech_duration_ms=250
+        )
+
+    def _prepare(self, config: VADConfig) -> None:
+        self.prepared.append(config)
+
     @property
     def requirements(self) -> AudioRequirements:
         return AudioRequirements(
@@ -29,14 +43,7 @@ class _TestableVAD(FrameBasedVAD[VADConfig]):
         pass
 
     def _is_speech(self, chunk, config):
-        return True
-
-    def detect(self, audio_sequence, config=None):
-        return []
-
-    async def adetect(self, audio_sequence, config=None):
-        return
-        yield
+        return chunk.data == _SPEECH
 
 
 @pytest.fixture
@@ -51,16 +58,58 @@ def config():
     )
 
 
-def _chunk(start: int, end: int) -> AudioChunk:
+def _chunk(
+    start: int, end: int, sample_rate: int = 1000, data: bytes = _SILENCE
+) -> AudioChunk:
     return AudioChunk(
         id=uuid4(),
-        data=b"\x00\x80",
-        sample_rate=16000,
+        data=data,
+        sample_rate=sample_rate,
         start=start,
         end=end,
         channels=1,
         dtype=DataType.FLOAT32,
     )
+
+
+def _speech_then_silence() -> list[AudioChunk]:
+    # 300 ms of speech, then 200 ms of silence, at 1 kHz
+    return [_chunk(0, 300, data=_SPEECH), _chunk(300, 500)]
+
+
+async def _aiter(chunks):
+    for chunk in chunks:
+        yield chunk
+
+
+# --- detect / adetect ---
+
+
+def test_detect_turns_speech_then_silence_into_a_padded_span(vad):
+    assert vad.detect(_speech_then_silence()) == [SampleSpan(start=0, end=330)]
+
+
+async def test_adetect_yields_the_same_spans_as_detect(vad):
+    spans = [span async for span in vad.adetect(_aiter(_speech_then_silence()))]
+    assert spans == vad.detect(_speech_then_silence())
+
+
+@pytest.mark.parametrize("mode", ["detect", "adetect"])
+async def test_the_backend_is_prepared_once_with_the_given_config(vad, config, mode):
+    if mode == "detect":
+        vad.detect(_speech_then_silence(), config)
+    else:
+        [span async for span in vad.adetect(_aiter(_speech_then_silence()), config)]
+    assert vad.prepared == [config]
+
+
+def test_detect_on_no_audio_returns_no_span_and_uses_the_default_config(vad):
+    assert vad.detect([]) == []
+    assert vad.prepared == [vad._default_config()]
+
+
+def test_speech_still_open_at_the_end_yields_no_span(vad):
+    assert vad.detect([_chunk(0, 300, data=_SPEECH)]) == []
 
 
 # --- _on_speech ---
@@ -174,3 +223,34 @@ def test_on_silence_resets_silence_on_subsequent_not_in_speech(vad, config):
     result = vad._on_silence(state, chunk2, config)
     assert result is None
     assert state.silence_ms == 0
+
+
+# --- sample offsets vs milliseconds ---
+
+
+def test_on_speech_counts_milliseconds_not_samples_at_16khz(vad, config):
+    state = VADState()
+    vad._on_speech(state, _chunk(0, 512, sample_rate=16000), config)
+    assert state.speech_ms == 32
+
+
+def test_on_speech_accumulates_fractional_ms_without_drift(vad, config):
+    state = VADState()
+    for i in range(100):
+        vad._on_speech(state, _chunk(i * 300, (i + 1) * 300, sample_rate=16000), config)
+    assert state.speech_ms == pytest.approx(1875)  # 100 x 18.75 ms
+
+
+def test_on_speech_pads_backward_in_samples_at_16khz(vad, config):
+    state = VADState(last_speech_end=8000)
+    vad._on_speech(state, _chunk(16000, 16512, sample_rate=16000), config)
+    assert state.segment_start == 16000 - 480  # 30 ms at 16 kHz
+
+
+def test_on_silence_counts_milliseconds_and_pads_end_in_samples_at_8khz(vad, config):
+    state = VADState(in_speech=True, speech_ms=300, segment_start=0)
+    first = vad._on_silence(state, _chunk(8000, 8400, sample_rate=8000), config)
+    assert first is None
+    assert state.silence_ms == 50
+    span = vad._on_silence(state, _chunk(8400, 8800, sample_rate=8000), config)
+    assert span == SampleSpan(start=0, end=8400 + 240)  # 30 ms at 8 kHz

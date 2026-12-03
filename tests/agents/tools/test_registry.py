@@ -1,17 +1,23 @@
 import asyncio
+import json
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 from pydantic import BaseModel
 
 from agent_platform.agents.tools import (
     Tool,
+    ToolCallContext,
     ToolCallValidationError,
     ToolError,
     ToolRegistry,
+    current_tool_call,
     is_tool_validation_error,
 )
 from agent_platform.agents.tools.errors import ToolTimeoutError
+from agent_platform.core.schemas.document import ImageDocument
+from agent_platform.core.schemas.enums import ImageFormat
 from agent_platform.core.schemas.message import ToolCall
 
 
@@ -243,6 +249,66 @@ class TestToolRegistry:
         assert is_tool_validation_error(message) is False
 
 
+class _AllDefaultsInput(BaseModel):
+    limit: int = 10
+
+
+class _AllDefaultsTool(Tool):
+    name = "all_defaults"
+    description = "A tool whose fields all have defaults"
+    input_schema = _AllDefaultsInput
+
+    async def run(self, **kwargs):
+        return "ran"
+
+
+class TestArgumentsError:
+    @pytest.mark.asyncio
+    async def test_call_with_a_parse_error_is_not_run_even_if_defaults_would_pass(
+        self, registry
+    ):
+        tool = _AllDefaultsTool()
+        tool.run = AsyncMock()  # type: ignore[method-assign]
+        registry.register(tool)
+        call = ToolCall(
+            id="c1", name="all_defaults", arguments={}, arguments_error="bad token"
+        )
+
+        message = await registry.call_and_wrap(call)
+
+        tool.run.assert_not_awaited()  # type: ignore[attr-defined]
+        assert message.result.is_error is True
+        assert "Invalid JSON arguments for tool 'all_defaults': bad token" in (
+            message.result.content
+        )
+        assert is_tool_validation_error(message) is True
+
+    @pytest.mark.asyncio
+    async def test_schema_less_tool_also_rejects_a_parse_error(self, registry):
+        registry.register(_DummyTool())
+        call = ToolCall(
+            id="c2", name="dummy", arguments={}, arguments_error="bad token"
+        )
+
+        with pytest.raises(ToolCallValidationError, match="Invalid JSON arguments"):
+            await registry.resolve_call(call)
+
+    @pytest.mark.asyncio
+    async def test_streaming_path_tags_a_parse_error_as_validation_error(
+        self, registry
+    ):
+        registry.register(_StreamingTool())
+        call = ToolCall(
+            id="c3", name="streamer", arguments={}, arguments_error="bad token"
+        )
+
+        chunks = [chunk async for chunk in registry.call_and_stream(call)]
+
+        assert len(chunks) == 1
+        assert chunks[0].is_validation_error is True
+        assert "Invalid JSON arguments" in chunks[0].delta
+
+
 class TestCallAndWrap:
     @pytest.mark.asyncio
     async def test_cancelled_error_propagates(self, registry):
@@ -252,6 +318,102 @@ class TestCallAndWrap:
         call = ToolCall(id="c1", name="dummy", arguments={})
         with pytest.raises(asyncio.CancelledError):
             await registry.call_and_wrap(call)
+
+
+class _ReturnTool(Tool):
+    name = "returner"
+    description = "Returns whatever it was given"
+    input_schema = BaseModel
+
+    def __init__(self, value):
+        self._value = value
+
+    async def run(self, **kwargs):
+        return self._value
+
+
+class _Point(BaseModel):
+    x: int
+    y: int
+
+
+async def _wrap(value, **registry_kwargs):
+    registry = ToolRegistry(**registry_kwargs)
+    registry.register(_ReturnTool(value))
+    return await registry.call_and_wrap(
+        ToolCall(id="c1", name="returner", arguments={})
+    )
+
+
+class TestCallAndWrapSerialization:
+    @pytest.mark.asyncio
+    async def test_none_gives_empty_content(self):
+        message = await _wrap(None)
+        assert message.result.content == ""
+
+    @pytest.mark.asyncio
+    async def test_dict_is_json(self):
+        message = await _wrap({"handled": True})
+        assert message.result.content == '{"handled": true}'
+
+    @pytest.mark.asyncio
+    async def test_non_ascii_text_is_kept_readable(self):
+        message = await _wrap({"text": "déjà vu 東京"})
+        assert message.result.content == '{"text": "déjà vu 東京"}'
+
+    @pytest.mark.asyncio
+    async def test_image_document_replaces_bytes_with_a_placeholder(self):
+        image = ImageDocument(content=b"\x89PNG" * 10, format=ImageFormat.PNG)
+
+        message = await _wrap(image)
+
+        parsed = json.loads(message.result.content)
+        assert parsed["content"] == "<40 bytes>"
+        assert "PNG" not in message.result.content
+
+    @pytest.mark.asyncio
+    async def test_list_of_models_is_a_json_array(self):
+        message = await _wrap([_Point(x=1, y=2), _Point(x=3, y=4)])
+        assert json.loads(message.result.content) == [
+            {"x": 1, "y": 2},
+            {"x": 3, "y": 4},
+        ]
+
+    @pytest.mark.asyncio
+    async def test_tuple_with_bytes_is_walked(self):
+        message = await _wrap((b"abc", "ok"))
+        assert json.loads(message.result.content) == ["<3 bytes>", "ok"]
+
+    @pytest.mark.asyncio
+    async def test_unencodable_value_falls_back_to_str(self):
+        message = await _wrap({"id": UUID(int=1)})
+        assert json.loads(message.result.content) == {"id": str(UUID(int=1))}
+
+    @pytest.mark.asyncio
+    async def test_short_string_is_unchanged(self):
+        message = await _wrap("plain text")
+        assert message.result.content == "plain text"
+
+    @pytest.mark.asyncio
+    async def test_long_string_is_capped_with_a_marker(self):
+        message = await _wrap("a" * 50_000)
+
+        content = message.result.content
+        assert content.startswith("a" * 20_000)
+        assert "truncated" in content
+        assert "50000" in content
+        assert len(content) < 20_200
+
+    @pytest.mark.asyncio
+    async def test_custom_cap(self):
+        message = await _wrap("a" * 100, max_result_chars=10)
+        assert message.result.content.startswith("a" * 10 + "\n")
+        assert "a" * 11 not in message.result.content
+
+    @pytest.mark.asyncio
+    async def test_no_cap_keeps_the_whole_string(self):
+        message = await _wrap("a" * 50_000, max_result_chars=None)
+        assert message.result.content == "a" * 50_000
 
 
 class TestCallAndStream:
@@ -476,8 +638,9 @@ class TestToolCallObservability:
         assert span.attributes["tool.call.id"] == "c1"
         assert span.attributes["tool.kind"] == "function"
         assert span.attributes["tool.arguments.size"] > 0
-        assert span.attributes["tool.arguments.digest"]
-        # Off by default: arguments routinely carry user data.
+        # Off by default: arguments routinely carry user data, and a digest of
+        # a small value space is as revealing as the value itself.
+        assert "tool.arguments.digest" not in span.attributes
         assert "tool.arguments.content" not in span.attributes
 
     async def test_span_describes_the_result(self, registry, recorded_spans):
@@ -552,3 +715,83 @@ class TestToolCallObservability:
         (span,) = recorded_spans.get_finished_spans()
         assert "Paris" in span.attributes["tool.arguments.content"]
         assert span.attributes["tool.result.content"] == "weather for Paris"
+
+
+class _KeyTool(Tool):
+    name = "key_tool"
+    description = "Records the call context it runs under"
+    input_schema = BaseModel
+    supports_streaming = True
+
+    def __init__(self) -> None:
+        self.seen: list = []
+
+    async def run(self, **kwargs):
+        await asyncio.sleep(0)
+        self.seen.append(current_tool_call())
+        return "ok"
+
+    async def astream(self, **kwargs):
+        self.seen.append(current_tool_call())
+        yield "a"
+        await asyncio.sleep(0)
+        self.seen.append(current_tool_call())
+        yield "b"
+
+
+class TestToolCallContext:
+    @pytest.mark.asyncio
+    async def test_run_sees_the_call_id_as_key(self, registry):
+        tool = _KeyTool()
+        registry.register(tool)
+
+        await registry.call_and_wrap(ToolCall(id="c1", name="key_tool", arguments={}))
+
+        assert tool.seen == [
+            ToolCallContext(tool_name="key_tool", idempotency_key="c1")
+        ]
+
+    @pytest.mark.asyncio
+    async def test_run_sees_it_under_a_timeout(self, registry):
+        tool = _KeyTool()
+        registry.register(tool, timeout=5)
+
+        await registry.call_and_wrap(ToolCall(id="c1", name="key_tool", arguments={}))
+
+        assert [c.idempotency_key for c in tool.seen] == ["c1"]
+
+    @pytest.mark.asyncio
+    async def test_astream_sees_the_key_and_the_consumer_does_not(self, registry):
+        tool = _KeyTool()
+        registry.register(tool)
+        in_consumer = []
+
+        async for _chunk in registry.call_and_stream(
+            ToolCall(id="c1", name="key_tool", arguments={})
+        ):
+            in_consumer.append(current_tool_call())
+
+        assert [c.idempotency_key for c in tool.seen] == ["c1", "c1"]
+        assert in_consumer
+        assert all(c is None for c in in_consumer)
+
+    @pytest.mark.asyncio
+    async def test_gathered_calls_each_see_their_own_key(self, registry):
+        tool = _KeyTool()
+        registry.register(tool)
+
+        await asyncio.gather(
+            registry.call_and_wrap(ToolCall(id="c1", name="key_tool", arguments={})),
+            registry.call_and_wrap(ToolCall(id="c2", name="key_tool", arguments={})),
+        )
+
+        assert sorted(c.idempotency_key for c in tool.seen) == ["c1", "c2"]
+
+    @pytest.mark.asyncio
+    async def test_none_outside_the_registry_and_after_a_call(self, registry):
+        registry.register(_KeyTool())
+        assert current_tool_call() is None
+
+        await registry.call_and_wrap(ToolCall(id="c1", name="key_tool", arguments={}))
+
+        assert current_tool_call() is None

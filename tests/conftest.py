@@ -23,6 +23,7 @@ from agent_platform.core.schemas.message import (
     UserMessage,
 )
 from agent_platform.core.schemas.token import TokenUsage
+from tests.helpers.llm import FakeLLMProvider
 
 
 @pytest.fixture
@@ -88,19 +89,17 @@ def mock_langchain_response() -> MagicMock:
 
 
 @pytest.fixture
-def mock_llm():
-    llm = MagicMock()
-    llm.agenerate = AsyncMock()
-    llm.stream = MagicMock()
-    return llm
+def fake_llm() -> FakeLLMProvider:
+    return FakeLLMProvider()
 
 
 @pytest.fixture
 def no_retry_sleep(monkeypatch) -> None:
-    """Skip the real sleep delay in core.retry's retry-with-backoff helper."""
+    """Skip the real sleep delay in core.retry's retry-with-backoff helpers (async and sync)."""
     import agent_platform.core.retry as retry_mod
 
     monkeypatch.setattr(retry_mod.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(retry_mod.time, "sleep", MagicMock())
 
 
 @dataclass

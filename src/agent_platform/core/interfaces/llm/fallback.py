@@ -2,19 +2,24 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
-from agent_platform.core.errors import ProviderError
+from agent_platform.core.errors import PlatformError, ProviderError
 from agent_platform.core.interfaces.llm.base import BaseLLMProvider
 from agent_platform.core.interfaces.llm.config import GenerationConfig
+from agent_platform.core.interfaces.llm.errors import LLMServedModelMismatchError
 from agent_platform.core.interfaces.llm.response import LLMResponse, StreamChunk
+from agent_platform.core.interfaces.llm.tool_spec import ToolSpec
 from agent_platform.core.resilience import CircuitBreaker, CircuitState, RateLimiter
 from agent_platform.core.schemas.message import Prompt
-
-if TYPE_CHECKING:
-    from agent_platform.agents.tools.base import Tool
+from agent_platform.core.usage import UnpricedModelError, UsageLimitExceeded
 
 __all__ = ["FallbackEntry", "FallbackLLMProvider"]
+
+# A limit, or a cost limit's missing price, belongs to the caller, not the
+# provider: falling through to the next entry would hide it. A pin violation
+# means the vendor serves something other than what was pinned: retrying
+# another vendor would hide it too.
+_CALLER_ERRORS = (UsageLimitExceeded, UnpricedModelError, LLMServedModelMismatchError)
 
 
 @dataclass(frozen=True)
@@ -62,7 +67,7 @@ class FallbackLLMProvider(BaseLLMProvider):
         self,
         prompt: Prompt,
         config: GenerationConfig | None = None,
-        tools: list[Tool] | None = None,
+        tools: Sequence[ToolSpec] | None = None,
     ) -> LLMResponse:
         last_exc: Exception | None = None
         for entry, circuit in zip(self._entries, self._circuits, strict=True):
@@ -75,18 +80,18 @@ class FallbackLLMProvider(BaseLLMProvider):
                     self._config_for(config, entry.model),
                     tools,
                 )
+            except _CALLER_ERRORS:
+                raise
             except Exception as exc:  # noqa: BLE001 - any provider failure falls through
                 last_exc = exc
                 continue
-        raise ProviderError(
-            "All providers in the fallback chain failed", retryable=False
-        ) from last_exc
+        raise _all_failed(last_exc) from last_exc
 
     async def agenerate(
         self,
         prompt: Prompt,
         config: GenerationConfig | None = None,
-        tools: list[Tool] | None = None,
+        tools: Sequence[ToolSpec] | None = None,
     ) -> LLMResponse:
         if self._rate_limiter is not None:
             await self._rate_limiter.acquire()
@@ -101,18 +106,18 @@ class FallbackLLMProvider(BaseLLMProvider):
                     self._config_for(config, entry.model),
                     tools,
                 )
+            except _CALLER_ERRORS:
+                raise
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 continue
-        raise ProviderError(
-            "All providers in the fallback chain failed", retryable=False
-        ) from last_exc
+        raise _all_failed(last_exc) from last_exc
 
     async def stream(
         self,
         prompt: Prompt,
         config: GenerationConfig | None = None,
-        tools: list[Tool] | None = None,
+        tools: Sequence[ToolSpec] | None = None,
     ) -> AsyncIterator[StreamChunk]:
         """Falls over to the next entry only if a provider fails *before*
         yielding its first chunk. Once a chunk has reached the caller,
@@ -132,14 +137,35 @@ class FallbackLLMProvider(BaseLLMProvider):
                 ):
                     yielded_any = True
                     yield chunk
+            except _CALLER_ERRORS:
+                raise
             except Exception as exc:  # noqa: BLE001
-                circuit.record_failure()
+                circuit.record_error(exc)
                 if yielded_any:
                     raise
                 last_exc = exc
                 continue
             circuit.record_success()
             return
-        raise ProviderError(
-            "All providers in the fallback chain failed", retryable=False
-        ) from last_exc
+        raise _all_failed(last_exc) from last_exc
+
+
+def _all_failed(last_exc: Exception | None) -> ProviderError:
+    """Build the error raised when no entry of the chain could answer.
+
+    It keeps the last failure's `code`, `retryable` and `retry_after`, so the
+    caller still learns why (a rate limit, a timeout) instead of a generic
+    failure. With no failure to copy (every circuit is open) or a failure that
+    carries no contract, the chain is reported as unavailable.
+    """
+    message = "All providers in the fallback chain failed"
+    if isinstance(last_exc, PlatformError):
+        return ProviderError(
+            message,
+            code=last_exc.code,
+            retryable=last_exc.retryable,
+            retry_after=last_exc.retry_after,
+        )
+    return ProviderError(
+        message, code="provider_unavailable", retryable=last_exc is None
+    )

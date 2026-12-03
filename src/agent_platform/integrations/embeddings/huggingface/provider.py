@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
 from typing import Any
 
 from huggingface_hub import AsyncInferenceClient, InferenceClient
@@ -15,7 +14,10 @@ from agent_platform.core.credentials import (
 )
 from agent_platform.core.errors import require_secret
 from agent_platform.integrations.credentials import HuggingFaceCredentials
-from agent_platform.integrations.embeddings._base import NativeEmbeddingProvider
+from agent_platform.integrations.embeddings._base import (
+    EmbedResult,
+    NativeEmbeddingProvider,
+)
 from agent_platform.integrations.embeddings.huggingface.config import (
     HuggingFaceEmbeddingConfig,
     HuggingFaceEmbeddingMode,
@@ -98,20 +100,24 @@ class HuggingFaceEmbeddingProvider(NativeEmbeddingProvider[HuggingFaceEmbeddingC
         params.update(config.extra_params)
         return params
 
+    # Neither mode reports a token count: local runs are not billed, and the
+    # Inference API's `feature_extraction` returns a bare array.
+
     def _embed_sync(
         self, texts: list[str], config: HuggingFaceEmbeddingConfig
-    ) -> Sequence[list[float]]:
+    ) -> EmbedResult:
         if config.mode is HuggingFaceEmbeddingMode.LOCAL:
-            return self._local_encode(texts, config)
+            return EmbedResult(self._local_encode(texts, config))
         client = self._hosted_sync_client(config)
         array = client.feature_extraction(texts, **self._hosted_params(config))
-        return [[float(x) for x in row] for row in array]
+        return EmbedResult([[float(x) for x in row] for row in array])
 
     async def _embed_async(
         self, texts: list[str], config: HuggingFaceEmbeddingConfig
-    ) -> Sequence[list[float]]:
+    ) -> EmbedResult:
         if config.mode is HuggingFaceEmbeddingMode.LOCAL:
-            return await asyncio.to_thread(self._local_encode, texts, config)
+            vectors = await asyncio.to_thread(self._local_encode, texts, config)
+            return EmbedResult(vectors)
         client = self._hosted_client(config)
         array = await client.feature_extraction(texts, **self._hosted_params(config))
-        return [[float(x) for x in row] for row in array]
+        return EmbedResult([[float(x) for x in row] for row in array])

@@ -17,7 +17,6 @@ from agent_platform.integrations.credentials import (
     GoogleVisionCredentials,
     HuggingFaceCredentials,
     JinaCredentials,
-    MidjourneyCredentials,
     MistralCredentials,
     OllamaCredentials,
     OpenAICredentials,
@@ -125,10 +124,12 @@ class TestJinaCredentials:
         assert isinstance(creds, Credentials)
 
 
-class TestMidjourneyCredentials:
-    def test_can_be_instantiated(self):
-        creds = MidjourneyCredentials()
-        assert isinstance(creds, Credentials)
+class TestTavilyCredentials:
+    def test_reads_the_api_key_from_the_environment(self, monkeypatch):
+        from agent_platform.integrations.credentials import TavilyCredentials
+
+        monkeypatch.setenv("TAVILY_API_KEY", "tvly-env")
+        assert TavilyCredentials().api_key.get_secret_value() == "tvly-env"
 
 
 class TestQdrantCredentials:
@@ -153,6 +154,15 @@ class TestAWSTextractCredentials:
     def test_can_be_instantiated(self):
         creds = AWSTextractCredentials()
         assert isinstance(creds, Credentials)
+
+    def test_secret_key_is_a_secret_hidden_from_repr(self, monkeypatch):
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s3cret-value")
+
+        creds = AWSTextractCredentials()
+
+        assert isinstance(creds.aws_secret_access_key, SecretStr)
+        assert creds.aws_secret_access_key.get_secret_value() == "s3cret-value"
+        assert "s3cret-value" not in repr(creds)
 
 
 class TestResolveCredentials:

@@ -2,8 +2,10 @@
 
 ## Design
 
-`evals/` sits above `agents/` in the layer stack: `core` → `integrations` →
-`components` → `pipelines` → `agents` → `evals`. It answers a question none
+`evals/` is the top of the layer stack: `core` → `integrations` →
+`components` → `pipelines` → `agents` → `workflows` → `evals`. An
+`EvalTarget` is any async callable, so a pipeline or workflow can be graded
+without an agent; the shipped target helpers wrap agents. It answers a question none
 of the layers below it can: did a prompt, model, or agent-loop change
 regress behavior? Nothing here is a new provider surface, scorers inject
 existing `core/interfaces` ABCs (`BaseLLMProvider`, `BaseEmbeddingProvider`)
@@ -47,9 +49,14 @@ instead of a raw traceback.
 3. Pick one or more `Scorer`s.
 4. `EvalRunner(target, scorers).arun(dataset) -> EvalReport`.
 
-Each case runs in isolation: a scorer/target exception is caught, logged,
+Each case runs in isolation: a scorer/target exception, a
+`UsageLimitExceeded` of the case's own scopes included (a run, a
+conversation, a budget the target opens), is caught, logged,
 and recorded as a failed `EvalResult` (`error` set, `passed=False`) rather
-than aborting the run, the same pattern `ToolRegistry.call_and_wrap`
+than aborting the run. A limit of a scope bound around `arun` is the
+exception: wrap `arun` in `usage_budget(UsageLimits(...))` to cap the whole
+eval run (target and LLM judges alike), and passing it cancels the running
+cases and raises `UsageLimitExceeded`. This follows the same pattern `ToolRegistry.call_and_wrap`
 (`agents/tools/registry.py`) already uses for tool calls. Cases run
 concurrently, bounded by `EvalRunner(concurrency=...)`, and each is wrapped
 in an `_EvalCaseRun` observation (`core/observability`) tagged with
@@ -72,8 +79,11 @@ pattern (`core/similarity.py::similarity_bounds`).
 An `EvalTarget` adapter turns whatever's under test into
 `Callable[[EvalCase], Awaitable[EvalOutput]]`. `agent_executor_target`
 wraps `AgentExecutor.run_with_messages` and captures the tool calls the
-agent actually made; `conversation_agent_target` wraps
-`ConversationAgent.chat` and diffs `.history` for the same. A pipeline
+agent actually made; `conversation_agent_target` runs each case on its own
+fork, `agent.with_conversation(uuid4())`, which starts with an empty history,
+and reads the tool calls from the fork's history. Concurrent cases never see
+each other's turns, and the original agent's history and token usage stay
+unchanged; history already on the agent is not part of a case. A pipeline
 target follows the same shape, no new abstraction needed.
 
 ## Worked Example: `conversation_tool_selection.jsonl`

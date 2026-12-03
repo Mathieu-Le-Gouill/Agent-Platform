@@ -1,26 +1,45 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 from collections.abc import AsyncIterator
+from typing import Any
 
 from agent_platform.core.credentials import (
     ClientOptions,
     resolve_client_options,
     resolve_credentials,
-    resolve_max_retries,
     resolve_timeout,
 )
-from agent_platform.core.errors import ProviderError, error_logged, require_secret
+from agent_platform.core.errors import (
+    ProviderError,
+    ValidationError,
+    error_logged,
+    require_secret,
+)
 from agent_platform.core.interfaces.speech.base import BaseSpeechToText
 from agent_platform.core.retry import with_retry
 from agent_platform.core.schemas.chunk import AudioChunk
 from agent_platform.core.schemas.conversation import Transcript, Utterance
+from agent_platform.core.schemas.enums import AudioFormat, DataType
 from agent_platform.integrations.credentials import DeepgramCredentials
+from agent_platform.integrations.sdk_errors import translate_sdk_error
 from agent_platform.integrations.speech_to_text.deepgram.config import DeepgramConfig
 from agent_platform.integrations.speech_to_text.deepgram.mappers import (
     parse_deepgram_result,
 )
 from agent_platform.integrations.speech_to_text.language import parse_language
+
+_ERROR_MESSAGE = "Speech-to-text failed"
+_translate = functools.partial(translate_sdk_error, operation=_ERROR_MESSAGE)
+
+# Applied when neither `DeepgramConfig.timeout` nor `ClientOptions.timeout` is
+# set. Long audio needs minutes, and the SDK's own default is 60 seconds.
+DEFAULT_STT_TIMEOUT_SECONDS = 300.0
+
+# Deepgram's names for headerless PCM samples
+# (https://developers.deepgram.com/docs/encoding): linear32 is 32-bit float.
+_RAW_ENCODINGS = {DataType.FLOAT32: "linear32", DataType.INT16: "linear16"}
 
 
 class DeepgramSTT(BaseSpeechToText[DeepgramConfig]):
@@ -45,21 +64,22 @@ class DeepgramSTT(BaseSpeechToText[DeepgramConfig]):
         from deepgram import AsyncDeepgramClient
 
         # `AsyncDeepgramClient`'s generated `BaseClient.__init__` (deepgram/base_client.py)
-        # takes plain `timeout: float | None` / `max_retries: int | None` kwargs with the
-        # same semantics as `ClientOptions`, so those two resolve cleanly. `base_url` does
-        # not: the SDK has no single base-URL kwarg, only an `environment:
+        # takes plain `timeout: float | None` / `max_retries: int | None` kwargs, so those
+        # two resolve cleanly (the platform's `with_retry` is the only retry layer, so
+        # the SDK makes none). `base_url` does not: the SDK has no single base-URL kwarg, only an `environment:
         # DeepgramClientEnvironment` object with 4 separate URLs (`base`/`production`/
         # `agent`/`agent_rest` for REST vs. websocket vs. the voice-agent endpoints), so a
         # single `ClientOptions.base_url` string has no faithful 1:1 translation. Left
         # unwired rather than guessing which of the 4 URLs it should populate.
+        timeout = resolve_timeout(config.timeout, self._client_options)
         return AsyncDeepgramClient(
             api_key=self._api_key(),
-            timeout=resolve_timeout(config.timeout, self._client_options),
-            max_retries=resolve_max_retries(config.max_retries, self._client_options),
+            timeout=timeout if timeout is not None else DEFAULT_STT_TIMEOUT_SECONDS,
+            max_retries=0,
         )
 
-    @error_logged(re_raise=ProviderError, message="Speech-to-text failed")
-    @with_retry()
+    @error_logged(re_raise=ProviderError, message=_ERROR_MESSAGE)
+    @with_retry(translate=_translate)
     async def transcribe(
         self, audio: AudioChunk, config: DeepgramConfig | None = None
     ) -> Transcript:
@@ -82,9 +102,8 @@ class DeepgramSTT(BaseSpeechToText[DeepgramConfig]):
             request=audio.data, **kwargs
         )
 
-        results = response.results
-        channel = results.channels[0]
-        language = parse_language(getattr(results, "language", None) or "en")
+        channel = response.results.channels[0]
+        language = parse_language(channel.detected_language or config.language or "en")
 
         utterances = []
         for alt in channel.alternatives:
@@ -116,13 +135,20 @@ class DeepgramSTT(BaseSpeechToText[DeepgramConfig]):
         config = config or self._default_config()
 
         async def _stream() -> AsyncIterator[Transcript]:
+            # The socket's audio parameters are fixed when it opens, so they
+            # are read from the first frame.
+            first = await anext(frames, None)
+            if first is None:
+                return
+            audio_params = _stream_audio_params(first)
             client = self._build_client(config)
 
-            connect_kwargs = dict(
+            connect_kwargs: dict[str, Any] = dict(
                 model=config.model,
                 smart_format=config.smart_format,
                 punctuate=config.punctuate,
                 utterance_end_ms="1000",
+                **audio_params,
             )
             if config.language:
                 connect_kwargs["language"] = config.language
@@ -131,6 +157,7 @@ class DeepgramSTT(BaseSpeechToText[DeepgramConfig]):
             async with client.listen.v1.connect(**connect_kwargs) as socket:
 
                 async def _send_frames() -> None:
+                    await socket.send_media(first.data)
                     async for chunk in frames:
                         await socket.send_media(chunk.data)
                     await socket.send_close_stream()
@@ -148,3 +175,37 @@ class DeepgramSTT(BaseSpeechToText[DeepgramConfig]):
                 await sender
 
         return _stream()
+
+
+def _stream_audio_params(chunk: AudioChunk) -> dict[str, Any]:
+    """Return the socket parameters that describe `chunk`'s audio.
+
+    Deepgram reads the header of containerized audio and must not be given an
+    encoding for it; headerless samples need `encoding` and `sample_rate`.
+    """
+    if chunk.format is AudioFormat.UNKNOWN:
+        raise ValidationError(
+            "Deepgram streaming needs the audio format of the first frame; "
+            "set AudioChunk.format, AudioFormat.PCM for headerless samples"
+        )
+    if chunk.format is not AudioFormat.PCM:
+        return {}
+    encoding = _RAW_ENCODINGS.get(chunk.dtype)
+    if encoding is None:
+        raise ValidationError(
+            f"Deepgram streaming has no encoding for raw {chunk.dtype} samples; "
+            "send float32 or int16 PCM, or a containerized format"
+        )
+    if chunk.channels != 1:
+        # Platform raw audio is planar (`AudioIO.from_tensor` writes [C, N]),
+        # and Deepgram's docs do not state the layout it expects for raw
+        # multi-channel audio, so only mono is sent.
+        raise ValidationError(
+            f"Deepgram streaming accepts mono raw audio only, got "
+            f"{chunk.channels} channels; downmix first or send a containerized format"
+        )
+    return {
+        "encoding": encoding,
+        "sample_rate": chunk.sample_rate,
+        "channels": chunk.channels,
+    }

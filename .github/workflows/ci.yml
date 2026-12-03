@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    branches: [main, dev]
   workflow_dispatch:
 
 concurrency:
@@ -28,9 +28,14 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@v3
+        with:
+          version: "0.11.15"
 
-      - name: Install dependencies
-        run: uv pip install --system -e ".[dev,all]"
+      # --locked fails when pyproject.toml changed without a re-lock.
+      - name: Install dependencies from uv.lock
+        run: |
+          uv sync --locked --extra dev --extra all --python 3.11
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Lint with ruff
         run: ruff check .
@@ -62,6 +67,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@v3
+        with:
+          version: "0.11.15"
 
       - name: Install FFmpeg shared libraries
         # torchcodec (pulled in by pyannote-audio 4.x, which uv only resolves on
@@ -69,8 +76,10 @@ jobs:
         # imports it eagerly. The runner image ships no FFmpeg runtime.
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
-      - name: Install dependencies
-        run: uv pip install --system -e ".[dev,all]"
+      - name: Install dependencies from uv.lock
+        run: |
+          uv sync --locked --extra dev --extra all --python ${{ matrix.python-version }}
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Run tests
         run: pytest -v --cov=src/agent_platform --cov-report=term-missing --cov-report=xml
@@ -81,6 +90,29 @@ jobs:
         with:
           name: coverage-report
           path: coverage.xml
+
+  docker:
+    name: Production image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build production image
+        run: docker build --target production -t agent-platform:ci .
+
+      - name: Start the container and probe /health
+        run: |
+          # Dummy key, not a secret: the API refuses to start without one.
+          docker run -d --name ap-smoke -p 8000:8000 \
+            -e 'AGENT_PLATFORM_API_KEYS=["ci-smoke"]' agent-platform:ci
+          for _ in $(seq 1 30); do
+            if curl -fsS http://localhost:8000/health; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs ap-smoke
+          exit 1
 
   evals:
     name: Evals
@@ -97,6 +129,8 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@v3
+        with:
+          version: "0.11.15"
 
       - name: Install FFmpeg shared libraries
         # torchcodec (pulled in by pyannote-audio 4.x, which uv only resolves on
@@ -104,8 +138,10 @@ jobs:
         # imports it eagerly. The runner image ships no FFmpeg runtime.
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
-      - name: Install dependencies
-        run: uv pip install --system -e ".[dev,all]"
+      - name: Install dependencies from uv.lock
+        run: |
+          uv sync --locked --extra dev --extra all --python 3.11
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Run golden eval
         env:

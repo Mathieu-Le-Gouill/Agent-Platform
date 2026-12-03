@@ -24,7 +24,7 @@ async def buffered_stream(
 
     async for chunk in frames:
         buffer.append(chunk)
-        buffer_ms += chunk.end - chunk.start
+        buffer_ms += chunk.duration_ms
 
         if buffer_ms < min_duration_ms:
             continue

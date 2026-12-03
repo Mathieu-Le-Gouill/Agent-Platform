@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from enum import StrEnum
 from typing import Any, TypeVar
 
-from agent_platform.core.errors import ProviderError
+from agent_platform.core.errors import ConfigError, PlatformError, ProviderError
 
 _T = TypeVar("_T")
 
@@ -51,8 +51,8 @@ class CircuitBreaker:
 
         try:
             result = func(*args, **kwargs)
-        except Exception:
-            self.record_failure()
+        except Exception as exc:
+            self.record_error(exc)
             raise
         else:
             self.record_success()
@@ -66,12 +66,24 @@ class CircuitBreaker:
 
         try:
             result = await func(*args, **kwargs)
-        except Exception:
-            self.record_failure()
+        except Exception as exc:
+            self.record_error(exc)
             raise
         else:
             self.record_success()
             return result
+
+    def record_error(self, exc: Exception) -> None:
+        """Count `exc` as a failure unless it is a non-retryable `PlatformError`.
+
+        A non-retryable error (a bad request, a revoked key) says nothing about
+        whether the service is up, so it must not open the circuit. Public for
+        call sites that can't route through `call()`/`acall()`, such as one
+        step of a streaming response.
+        """
+        if isinstance(exc, PlatformError) and not exc.retryable:
+            return
+        self.record_failure()
 
     def record_success(self) -> None:
         """Reset the breaker to closed. Public so callers that can't route a
@@ -94,11 +106,24 @@ class CircuitBreaker:
 
 
 class RateLimiter:
-    """Token-bucket limiter: `rate` tokens/second replenish up to `burst` capacity."""
+    """Token-bucket limiter: `rate` tokens/second replenish up to `burst` capacity.
+
+    Raises `ConfigError` when `rate <= 0` or the capacity (`burst`, else `rate`)
+    is below 1: a bucket that can never hold one token would make `acquire()`
+    wait forever.
+    """
 
     def __init__(self, *, rate: float, burst: float | None = None) -> None:
+        capacity = burst if burst is not None else rate
+        if rate <= 0:
+            raise ConfigError(f"rate must be greater than 0, got {rate}")
+        if capacity < 1:
+            raise ConfigError(
+                f"burst (default: rate) must be at least 1 so one token fits, "
+                f"got {capacity}"
+            )
         self._rate = rate
-        self._capacity = burst if burst is not None else rate
+        self._capacity = capacity
         self._tokens = self._capacity
         self._updated_at = time.monotonic()
         self._lock = asyncio.Lock()

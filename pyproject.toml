@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent_platform"
-version = "0.1.0"
+version = "0.3.0"
 description = "Async-first, pydantic v2 platform for composable LLM agents and pipelines (RAG, speech translation, ingestion) over pluggable provider integrations."
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
@@ -95,9 +95,8 @@ vad = ["agent_platform[vad-silero,vad-webrtc,vad-pvcobra,vad-ten]"]
 
 # --- Image Generation ---
 image-dalle = ["openai"]
-image-midjourney = ["httpx"]
 image-stable-diffusion = ["diffusers[torch]", "accelerate"]
-image = ["agent_platform[image-dalle,image-midjourney,image-stable-diffusion]"]
+image = ["agent_platform[image-dalle,image-stable-diffusion]"]
 
 # --- Clustering ---
 clustering-hdbscan = ["hdbscan"]
@@ -111,6 +110,10 @@ classification-transformers = ["transformers"]
 moderation-openai = ["openai>=2.48"]
 # `moderation-local` (keyword-rule fallback) needs no extra: pure stdlib.
 moderation = ["agent_platform[moderation-openai]"]
+
+# --- Web Search ---
+web-search-tavily = ["httpx"]
+web-search = ["agent_platform[web-search-tavily]"]
 
 # --- API ---
 api = ["fastapi~=0.121", "uvicorn[standard]~=0.34"]
@@ -144,11 +147,11 @@ evals = ["agent_platform[dataset-huggingface]"]
 # Only `integrations/mcp/stdio/provider.py` imports `mcp`; agents/tools/mcp/'s
 # adapter and discovery helpers depend on the core/interfaces/mcp/ ABC only,
 # so they import fine without this extra installed.
-tools-mcp = ["mcp>=1.2"]
+tools-mcp = ["mcp>=2.0,<3"]
 
 # --- Everything (parity with the old monolithic install) ---
 all = [
-    "agent_platform[llm,embeddings,vector-store,reranking,stt,translation,ocr,vad,image,clustering,classification-transformers,moderation,chunking,loader-av,loader-soundfile,dataset,evals,tools-mcp,api,tracing]",
+    "agent_platform[llm,embeddings,vector-store,reranking,stt,translation,ocr,vad,image,clustering,classification-transformers,moderation,web-search,chunking,loader-av,loader-soundfile,dataset,evals,tools-mcp,api,tracing]",
 ]
 
 dev = [
@@ -180,6 +183,13 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 agent_platform = ["py.typed"]
+
+[tool.uv]
+# whisperx 3.4.5 caps ctranslate2 below 4.5, whose 4.4.0 library requests an
+# executable stack that newer glibc (current CI runners) refuses to load.
+# whisperx 3.7+ lifts the cap but pins numpy<2.1 and pandas<2.3 for the whole
+# environment. Applies to this project's lock only, not to published metadata.
+override-dependencies = ["ctranslate2>=4.5"]
 
 [tool.ruff]
 line-length = 88
@@ -229,7 +239,9 @@ exclude_also = [
 
 [tool.importlinter]
 root_package = "agent_platform"
-exclude_type_checking_imports = true
+# False: a type-only import still couples layers, so the contracts below count
+# `if TYPE_CHECKING:` imports too.
+exclude_type_checking_imports = false
 # Needed by the "Core imports no tracing SDK" contract; import-linter only
 # accepts it at the root, where it applies to every contract.
 include_external_packages = true

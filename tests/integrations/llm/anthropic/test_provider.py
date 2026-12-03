@@ -1,13 +1,19 @@
+import copy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import anthropic
+import httpx
 import pytest
-from pydantic import BaseModel, SecretStr
+from anthropic.types import MessageDeltaUsage, OutputTokensDetails, Usage
+from pydantic import BaseModel, Field, SecretStr
 
 from agent_platform.agents.tools.base import Tool
+from agent_platform.core.credentials import ClientOptions
 from agent_platform.core.errors import MissingCredentialError, ProviderError
 from agent_platform.core.interfaces.llm.batch import BatchRequest, BatchStatus
 from agent_platform.core.interfaces.llm.response import ResponseFormat
+from agent_platform.core.schemas import model_schema
 from agent_platform.core.schemas.document import AudioDocument, ImageDocument
 from agent_platform.core.schemas.enums import AudioFormat, FinishReason, ImageFormat
 from agent_platform.core.schemas.message import (
@@ -22,6 +28,8 @@ from agent_platform.core.schemas.message import (
     ToolResult,
     UserMessage,
 )
+from agent_platform.core.schemas.token import TokenUsage
+from agent_platform.core.usage import usage_budget
 from agent_platform.integrations.credentials import AnthropicCredentials
 from agent_platform.integrations.llm.anthropic.config import AnthropicGenerationConfig
 from agent_platform.integrations.llm.anthropic.mappers import (
@@ -35,6 +43,9 @@ from agent_platform.integrations.llm.anthropic.mappers import (
 )
 from agent_platform.integrations.llm.anthropic.mappers import (
     to_native_params as _to_native_params,
+)
+from agent_platform.integrations.llm.anthropic.mappers import (
+    usage_from_native as _usage_from_native,
 )
 from agent_platform.integrations.llm.anthropic.provider import AnthropicLLM
 
@@ -57,9 +68,11 @@ def _response(
     output_tokens: int = 0,
     stop_reason: str | None = "end_turn",
     id: str = "msg-1",
+    model: str | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         id=id,
+        model=model,
         content=content,
         usage=SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens),
         stop_reason=stop_reason,
@@ -87,6 +100,11 @@ class TestBlockToNative:
         assert result["source"]["type"] == "base64"
         assert result["source"]["media_type"] == "image/png"
         assert result["source"]["data"]
+
+    def test_image_block_unknown_format_falls_back_to_png(self):
+        doc = ImageDocument(content=b"\x89PNG")
+        result = _block_to_native(ImageBlock(image=doc))
+        assert result["source"]["media_type"] == "image/png"
 
     def test_audio_block_unsupported(self):
         doc = AudioDocument(content=b"RIFF....", format=AudioFormat.WAV)
@@ -187,7 +205,9 @@ class TestToNativeParams:
     def test_default_config(self):
         cfg = AnthropicGenerationConfig()
         result = _to_native_params(cfg)
-        assert result == {"max_tokens": 1024}
+        # Fits the 4096-token cap of Claude 3 models and finishes within
+        # the default 120 s timeout of a non-streaming call.
+        assert result == {"max_tokens": 4096}
 
     def test_with_max_tokens(self):
         cfg = AnthropicGenerationConfig(max_tokens=500)
@@ -196,50 +216,176 @@ class TestToNativeParams:
 
     def test_with_all_fields(self):
         cfg = AnthropicGenerationConfig(
+            model="claude-sonnet-4-6",
             temperature=0.1,
             max_tokens=200,
-            top_p=0.9,
             top_k=40,
             stop_sequences=["stop1"],
         )
         result = _to_native_params(cfg)
         assert result["temperature"] == 0.1
         assert result["max_tokens"] == 200
-        assert result["top_p"] == 0.9
         assert result["top_k"] == 40
         assert result["stop_sequences"] == ["stop1"]
 
-    def test_thinking(self):
-        cfg = AnthropicGenerationConfig(thinking=True)
-        result = _to_native_params(cfg)
-        assert result["max_tokens"] == 8192
-        assert result["thinking"] == {"type": "enabled", "budget_tokens": 5000}
-        assert result["thinking"]["budget_tokens"] < result["max_tokens"]
+    def test_top_p_alone_is_sent_on_a_model_that_accepts_sampling(self):
+        cfg = AnthropicGenerationConfig(model="claude-haiku-4-5", top_p=0.9)
+        assert _to_native_params(cfg)["top_p"] == 0.9
 
-    def test_thinking_with_budget(self):
-        cfg = AnthropicGenerationConfig(thinking=True, thinking_budget=10000)
-        result = _to_native_params(cfg)
-        assert result["thinking"]["budget_tokens"] == 10000
-        assert result["thinking"]["budget_tokens"] < result["max_tokens"]
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "claude-opus-4-0",
+            "claude-sonnet-4-20250514",
+            "claude-opus-4-1-20250805",
+            "claude-sonnet-4-5-20250929",
+            "claude-haiku-4-5",
+            "claude-opus-4-5-20251101",
+            "claude-sonnet-4-6",
+            "claude-opus-4-6",
+        ],
+    )
+    def test_temperature_and_top_p_together_send_only_temperature(self, model, caplog):
+        cfg = AnthropicGenerationConfig(model=model, temperature=0.3, top_p=0.9)
+        with caplog.at_level("WARNING"):
+            result = _to_native_params(cfg)
+        assert result["temperature"] == 0.3
+        assert "top_p" not in result
+        assert "top_p is ignored" in caplog.text
 
-    def test_thinking_budget_exceeds_explicit_max_tokens(self):
-        cfg = AnthropicGenerationConfig(thinking=True, max_tokens=1024)
-        result = _to_native_params(cfg)
-        assert result["max_tokens"] == 1024
-        assert result["thinking"]["budget_tokens"] < result["max_tokens"]
+    @pytest.mark.parametrize(
+        "model",
+        ["claude-3-haiku-20240307", "claude-3-5-sonnet-20241022"],
+    )
+    def test_claude_3_models_get_both(self, model, caplog):
+        cfg = AnthropicGenerationConfig(model=model, temperature=0.3, top_p=0.9)
+        with caplog.at_level("WARNING"):
+            result = _to_native_params(cfg)
+        assert (result["temperature"], result["top_p"]) == (0.3, 0.9)
+        assert "top_p is ignored" not in caplog.text
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "claude-opus-4-7",
+            "claude-opus-4-8",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+            "claude-future-9",
+        ],
+    )
+    def test_models_that_reject_sampling_get_none_and_warn(self, model, caplog):
+        cfg = AnthropicGenerationConfig(
+            model=model, temperature=0.3, top_p=0.9, top_k=5
+        )
+        with caplog.at_level("WARNING"):
+            result = _to_native_params(cfg)
+        assert not {"temperature", "top_p", "top_k"} & result.keys()
+        assert caplog.text.count("does not accept sampling parameters") == 3
+        assert "0.3" not in caplog.text
+
+    def test_thinking_drops_temperature_and_top_k_but_keeps_top_p(self, caplog):
+        cfg = AnthropicGenerationConfig(
+            model="claude-sonnet-4-6",
+            temperature=0.3,
+            top_p=0.97,
+            top_k=5,
+            extra_params={"thinking": {"type": "adaptive"}},
+        )
+        with caplog.at_level("WARNING"):
+            result = _to_native_params(cfg)
+        assert "temperature" not in result
+        assert "top_k" not in result
+        assert result["top_p"] == 0.97
+        assert caplog.text.count("incompatible with thinking") == 2
 
     def test_effort(self):
         cfg = AnthropicGenerationConfig(effort="high")
         result = _to_native_params(cfg)
         assert result["output_config"] == {"effort": "high"}
         assert "thinking" not in result
-        assert result["max_tokens"] == 1024
+        assert result["max_tokens"] == 4096
 
-    def test_effort_takes_precedence_over_thinking(self):
-        cfg = AnthropicGenerationConfig(effort="max", thinking=True)
-        result = _to_native_params(cfg)
-        assert result["output_config"] == {"effort": "max"}
-        assert "thinking" not in result
+    def test_generic_reasoning_effort_maps_to_effort(self):
+        cfg = AnthropicGenerationConfig(reasoning_effort="medium")
+        assert _to_native_params(cfg)["output_config"] == {"effort": "medium"}
+
+    @pytest.mark.parametrize("level", ["none", "minimal"])
+    def test_lowest_generic_levels_map_to_low_and_log(self, level, caplog):
+        cfg = AnthropicGenerationConfig(reasoning_effort=level)
+        with caplog.at_level("DEBUG"):
+            result = _to_native_params(cfg)
+        assert result["output_config"] == {"effort": "low"}
+        assert f"'{level}'" in caplog.text
+        assert "'low'" in caplog.text
+
+    @pytest.mark.parametrize(
+        "model",
+        [
+            "claude-haiku-4-5",
+            "claude-sonnet-4-5-20250929",
+            "claude-opus-4-1-20250805",
+            "claude-opus-4-20250514",
+            "claude-sonnet-4-20250514",
+            "claude-3-5-haiku-20241022",
+        ],
+    )
+    def test_model_without_effort_support_sends_no_effort_and_warns(
+        self, model, caplog
+    ):
+        cfg = AnthropicGenerationConfig(model=model, reasoning_effort="high")
+        with caplog.at_level("WARNING"):
+            result = _to_native_params(cfg)
+        assert "output_config" not in result
+        assert caplog.text.count("reasoning_effort is ignored") == 1
+        assert model in caplog.text
+
+    @pytest.mark.parametrize(
+        ("model", "level", "sent"),
+        [
+            ("claude-opus-4-6", "xhigh", "high"),
+            ("claude-opus-4-5-20251101", "xhigh", "high"),
+            ("claude-sonnet-4-6", "xhigh", "high"),
+            ("claude-opus-4-5-20251101", "none", "low"),
+            ("claude-opus-4-7", "xhigh", "xhigh"),
+            ("claude-future-9", "xhigh", "xhigh"),
+            ("Claude-Opus-4-6", "xhigh", "high"),
+        ],
+    )
+    def test_effort_is_clamped_to_the_levels_the_model_accepts(
+        self, model, level, sent
+    ):
+        cfg = AnthropicGenerationConfig(model=model, reasoning_effort=level)
+        assert _to_native_params(cfg)["output_config"] == {"effort": sent}
+
+    def test_provider_effort_is_sent_unchanged_on_any_model(self):
+        cfg = AnthropicGenerationConfig(model="claude-opus-4-6", effort="xhigh")
+        assert _to_native_params(cfg)["output_config"] == {"effort": "xhigh"}
+        cfg = AnthropicGenerationConfig(model="claude-haiku-4-5", effort="high")
+        assert _to_native_params(cfg)["output_config"] == {"effort": "high"}
+
+    def test_provider_effort_wins_over_generic_reasoning_effort(self):
+        cfg = AnthropicGenerationConfig(effort="max", reasoning_effort="low")
+        assert _to_native_params(cfg)["output_config"] == {"effort": "max"}
+
+    def test_no_effort_is_sent_by_default(self):
+        assert "output_config" not in _to_native_params(AnthropicGenerationConfig())
+
+    @pytest.mark.parametrize("value", [True, False])
+    def test_parallel_tool_calls_with_tools(self, value):
+        cfg = AnthropicGenerationConfig(parallel_tool_calls=value)
+        result = _to_native_params(cfg, has_tools=True)
+        assert result["tool_choice"] == {
+            "type": "auto",
+            "disable_parallel_tool_use": not value,
+        }
+
+    def test_parallel_tool_calls_without_tools_is_not_sent(self):
+        cfg = AnthropicGenerationConfig(parallel_tool_calls=False)
+        assert "tool_choice" not in _to_native_params(cfg)
 
     def test_cache_control(self):
         cfg = AnthropicGenerationConfig(cache_control=True)
@@ -281,8 +427,42 @@ class TestToNativeParams:
         )
         result = _to_native_params(cfg)
         assert result["output_config"] == {
-            "format": {"type": "json_schema", "schema": schema}
+            "format": {
+                "type": "json_schema",
+                "schema": {
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}},
+                    "additionalProperties": False,
+                },
+            }
         }
+
+    def test_json_schema_is_reduced_to_the_supported_subset(self):
+        class _Answer(BaseModel):
+            score: int = Field(ge=1, le=10)
+            label: str = Field(max_length=5)
+
+        schema = model_schema(_Answer)
+        original = copy.deepcopy(schema)
+        cfg = AnthropicGenerationConfig(
+            response_format=ResponseFormat.JSON_SCHEMA, json_schema=schema
+        )
+        sent = _to_native_params(cfg)["output_config"]["format"]["schema"]
+
+        assert sent["additionalProperties"] is False
+        assert "minimum" not in sent["properties"]["score"]
+        assert "maximum" not in sent["properties"]["score"]
+        assert "maxLength" not in sent["properties"]["label"]
+        assert "minimum: 1" in sent["properties"]["score"]["description"]
+        assert schema == original
+
+    def test_json_schema_the_sdk_cannot_read_is_sent_unchanged(self):
+        schema = {"type": "object", "properties": {"anything": {}}}
+        cfg = AnthropicGenerationConfig(
+            response_format=ResponseFormat.JSON_SCHEMA, json_schema=schema
+        )
+        sent = _to_native_params(cfg)["output_config"]["format"]["schema"]
+        assert sent == schema
 
     def test_response_format_json_schema_merges_with_effort(self):
         schema = {"type": "object"}
@@ -294,11 +474,29 @@ class TestToNativeParams:
         result = _to_native_params(cfg)
         assert result["output_config"] == {
             "effort": "high",
-            "format": {"type": "json_schema", "schema": schema},
+            "format": {
+                "type": "json_schema",
+                "schema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False,
+                },
+            },
         }
 
 
 class TestFromNative:
+    def test_model_is_the_one_the_vendor_served(self):
+        response = _response([_text_block("Hi")], model="claude-sonnet-4-6-20260101")
+        result = _from_native_response(response, model="claude-sonnet-4-6")
+        assert result.model == "claude-sonnet-4-6-20260101"
+
+    @pytest.mark.parametrize("served", [None, ""])
+    def test_model_falls_back_to_requested_without_a_served_id(self, served):
+        response = _response([_text_block("Hi")], model=served)
+        result = _from_native_response(response, model="claude-sonnet-4-6")
+        assert result.model == "claude-sonnet-4-6"
+
     def test_simple_message(self):
         response = _response(
             [_text_block("Hello world")], input_tokens=1, output_tokens=2
@@ -332,16 +530,53 @@ class TestFromNative:
         assert len(result.message.tool_calls) == 1
 
 
+class TestUsageFromNative:
+    def test_cache_reads_and_writes_count_as_input(self):
+        usage = Usage(
+            input_tokens=10,
+            output_tokens=50,
+            cache_read_input_tokens=300,
+            cache_creation_input_tokens=40,
+            output_tokens_details=OutputTokensDetails(thinking_tokens=20),
+        )
+
+        assert _usage_from_native(usage) == TokenUsage(
+            input_tokens=350,
+            output_tokens=50,
+            reasoning_tokens=20,
+            cache_read_tokens=300,
+            cache_write_tokens=40,
+        )
+
+    def test_a_delta_keeps_the_fields_it_leaves_unset(self):
+        start = _usage_from_native(
+            Usage(
+                input_tokens=10,
+                output_tokens=1,
+                cache_read_input_tokens=300,
+                cache_creation_input_tokens=40,
+            )
+        )
+        delta = MessageDeltaUsage(output_tokens=25)
+
+        assert _usage_from_native(delta, start) == TokenUsage(
+            input_tokens=350,
+            output_tokens=25,
+            cache_read_tokens=300,
+            cache_write_tokens=40,
+        )
+
+
 class TestAnthropicLLMConstruction:
     def test_construct(self):
         provider = AnthropicLLM(_creds("sk-ant-123"))
         assert provider._credentials.api_key.get_secret_value() == "sk-ant-123"
 
-    def test_default_config(self):
-        provider = AnthropicLLM()
-        cfg = provider._default_config()
+    def test_the_bound_model_and_options_resolve_into_the_provider_config(self):
+        provider = AnthropicLLM(model="claude-sonnet-4-6", options={"effort": "high"})
+        cfg = provider._resolve(None)
         assert isinstance(cfg, AnthropicGenerationConfig)
-        assert cfg.model == "claude-sonnet-4-6"
+        assert (cfg.model, cfg.effort) == ("claude-sonnet-4-6", "high")
 
     def test_tool_to_schema(self):
         class _Input(BaseModel):
@@ -375,15 +610,65 @@ class TestAnthropicLLMConstruction:
         provider = AnthropicLLM(_creds())
         cfg = AnthropicGenerationConfig(max_retries=None)
         kwargs = provider._client_kwargs(cfg)
-        assert kwargs["max_retries"] == 3
-        assert "timeout" not in kwargs
+        assert kwargs["max_retries"] == 0
+        assert kwargs["timeout"] == 120.0
 
-    def test_client_kwargs_explicit_timeout_and_retries(self):
+    def test_client_kwargs_explicit_timeout(self):
         provider = AnthropicLLM(_creds())
         cfg = AnthropicGenerationConfig(timeout=30.0, max_retries=5)
         kwargs = provider._client_kwargs(cfg)
         assert kwargs["timeout"] == 30.0
-        assert kwargs["max_retries"] == 5
+        assert kwargs["max_retries"] == 0
+
+    def test_generate_clients_make_no_sdk_retries(self, mocker):
+        async_client = mocker.patch(
+            "agent_platform.integrations.llm.anthropic.provider.AsyncAnthropic"
+        )
+        sync_client = mocker.patch(
+            "agent_platform.integrations.llm.anthropic.provider.Anthropic"
+        )
+        provider = AnthropicLLM(_creds(), ClientOptions(max_retries=5))
+        cfg = AnthropicGenerationConfig()
+
+        provider._async_client(cfg)
+        provider._sync_client(cfg)
+
+        assert async_client.call_args.kwargs["max_retries"] == 0
+        assert sync_client.call_args.kwargs["max_retries"] == 0
+
+    def test_stream_client_keeps_the_configured_sdk_retries(self, mocker):
+        async_client = mocker.patch(
+            "agent_platform.integrations.llm.anthropic.provider.AsyncAnthropic"
+        )
+        provider = AnthropicLLM(_creds(), ClientOptions(max_retries=5))
+
+        provider._stream_client(AnthropicGenerationConfig())
+        assert async_client.call_args.kwargs["max_retries"] == 5
+
+        provider._stream_client(AnthropicGenerationConfig(max_retries=2))
+        assert async_client.call_args.kwargs["max_retries"] == 2
+        assert async_client.call_args.kwargs["timeout"] == 120.0
+
+    @staticmethod
+    def _status_error(status: int) -> anthropic.APIStatusError:
+        response = httpx.Response(status, request=httpx.Request("POST", "http://x"))
+        return anthropic.APIStatusError("boom", response=response, body=None)
+
+    @pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
+    def test_a_client_error_is_not_transient(self, status):
+        assert AnthropicLLM(_creds())._is_transient(self._status_error(status)) is False
+
+    @pytest.mark.parametrize("status", [408, 409, 429, 500, 529])
+    def test_a_temporary_status_is_transient(self, status):
+        assert AnthropicLLM(_creds())._is_transient(self._status_error(status)) is True
+
+    def test_a_timeout_or_connection_error_is_transient(self):
+        request = httpx.Request("POST", "http://x")
+        provider = AnthropicLLM(_creds())
+
+        assert provider._is_transient(anthropic.APITimeoutError(request=request))
+        assert provider._is_transient(anthropic.APIConnectionError(request=request))
+        assert provider._is_transient(ValueError("other")) is False
 
 
 class TestAnthropicLLMGenerate:
@@ -526,13 +811,54 @@ class TestAnthropicLLMGenerate:
 
         provider = AnthropicLLM(_creds())
         prompt = Prompt(messages=[UserMessage(content="Hi")])
-        with pytest.raises(ProviderError, match="LLM generation failed"):
+        with pytest.raises(ProviderError) as caught:
             await provider.agenerate(
                 prompt, config=AnthropicGenerationConfig(model="claude-sonnet-4-6")
             )
+        assert caught.value.code == "provider_unavailable"
 
 
 class TestAnthropicLLMStream:
+    async def _stream_models(self, mocker, served: str | None):
+        mock_anthropic = mocker.patch(
+            "agent_platform.integrations.llm.anthropic.provider.AsyncAnthropic"
+        )
+        mock_client = MagicMock()
+        mock_anthropic.return_value = mock_client
+        events = [
+            SimpleNamespace(
+                type="message_start",
+                message=SimpleNamespace(
+                    model=served,
+                    usage=SimpleNamespace(input_tokens=5, output_tokens=1),
+                ),
+            ),
+            SimpleNamespace(
+                type="content_block_delta",
+                delta=SimpleNamespace(type="text_delta", text="Hello"),
+            ),
+        ]
+
+        async def _gen():
+            for event in events:
+                yield event
+
+        mock_client.messages.create = AsyncMock(return_value=_gen())
+        provider = AnthropicLLM(_creds())
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+        config = AnthropicGenerationConfig(model="claude-sonnet-4-6")
+        return [c.model async for c in provider.stream(prompt, config=config)]
+
+    async def test_the_final_chunk_alone_carries_the_served_model(self, mocker):
+        models = await self._stream_models(mocker, "claude-sonnet-4-6-20260101")
+
+        assert models == [None, "claude-sonnet-4-6-20260101"]
+
+    async def test_the_final_chunk_falls_back_to_the_requested_model(self, mocker):
+        models = await self._stream_models(mocker, None)
+
+        assert models == [None, "claude-sonnet-4-6"]
+
     async def test_stream_yields_text_and_usage(self, mocker):
         mock_anthropic = mocker.patch(
             "agent_platform.integrations.llm.anthropic.provider.AsyncAnthropic"
@@ -543,7 +869,10 @@ class TestAnthropicLLMStream:
         events = [
             SimpleNamespace(
                 type="message_start",
-                message=SimpleNamespace(usage=SimpleNamespace(input_tokens=5)),
+                message=SimpleNamespace(
+                    model=None,
+                    usage=SimpleNamespace(input_tokens=5, output_tokens=1),
+                ),
             ),
             SimpleNamespace(
                 type="content_block_delta",
@@ -555,7 +884,8 @@ class TestAnthropicLLMStream:
             ),
             SimpleNamespace(
                 type="message_delta",
-                usage=SimpleNamespace(output_tokens=10),
+                delta=SimpleNamespace(stop_reason="max_tokens"),
+                usage=SimpleNamespace(input_tokens=None, output_tokens=10),
             ),
         ]
 
@@ -574,12 +904,90 @@ class TestAnthropicLLMStream:
 
         _, kwargs = mock_client.messages.create.call_args
         assert kwargs["system"] == "Be nice."
-        assert results[0].delta == "Hello"
-        assert results[1].delta == " World"
-        assert results[2].delta == ""
-        assert results[2].usage.output_tokens == 10
-        assert results[3].delta == ""
-        assert results[3].finish_reason == FinishReason.STOP
+        assert [c.delta for c in results] == ["Hello", " World", ""]
+        assert [c.usage for c in results if c.usage is not None] == [
+            TokenUsage(input_tokens=5, output_tokens=10)
+        ]
+        assert results[-1].finish_reason == FinishReason.LENGTH
+
+    async def test_a_stream_closed_early_records_the_usage_billed_so_far(self, mocker):
+        mock_anthropic = mocker.patch(
+            "agent_platform.integrations.llm.anthropic.provider.AsyncAnthropic"
+        )
+
+        async def _gen():
+            yield SimpleNamespace(
+                type="message_start",
+                message=SimpleNamespace(
+                    model=None,
+                    usage=SimpleNamespace(input_tokens=50, output_tokens=1),
+                ),
+            )
+            yield SimpleNamespace(
+                type="content_block_delta",
+                delta=SimpleNamespace(type="text_delta", text="Hello"),
+            )
+            yield SimpleNamespace(
+                type="message_delta",
+                delta=SimpleNamespace(stop_reason="end_turn"),
+                usage=SimpleNamespace(input_tokens=None, output_tokens=10),
+            )
+
+        mock_anthropic.return_value.messages.create = AsyncMock(return_value=_gen())
+        provider = AnthropicLLM(_creds())
+        config = AnthropicGenerationConfig(model="claude-sonnet-4-6")
+
+        with usage_budget() as budget:
+            chunks = provider.stream(
+                Prompt(messages=[UserMessage(content="Hi")]), config=config
+            )
+            assert (await anext(chunks)).delta == "Hello"
+            await chunks.aclose()
+
+        assert budget.usage.requests == 1
+        assert budget.usage.tokens == TokenUsage(input_tokens=50, output_tokens=1)
+
+    async def test_stream_takes_cumulative_counts_from_the_last_message_delta(
+        self, mocker
+    ):
+        mock_anthropic = mocker.patch(
+            "agent_platform.integrations.llm.anthropic.provider.AsyncAnthropic"
+        )
+        mock_client = MagicMock()
+        mock_anthropic.return_value = mock_client
+
+        # With server tools, `message_delta` reports a cumulative input count
+        # that replaces the one from `message_start`.
+        async def _gen():
+            yield SimpleNamespace(
+                type="message_start",
+                message=SimpleNamespace(
+                    model=None,
+                    usage=SimpleNamespace(input_tokens=100, output_tokens=2),
+                ),
+            )
+            yield SimpleNamespace(
+                type="message_delta",
+                delta=SimpleNamespace(stop_reason=None),
+                usage=SimpleNamespace(input_tokens=400, output_tokens=20),
+            )
+            yield SimpleNamespace(
+                type="message_delta",
+                delta=SimpleNamespace(stop_reason="end_turn"),
+                usage=SimpleNamespace(input_tokens=400, output_tokens=50),
+            )
+
+        mock_client.messages.create = AsyncMock(return_value=_gen())
+
+        provider = AnthropicLLM(_creds())
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+        config = AnthropicGenerationConfig(model="claude-sonnet-4-6")
+        results = [c async for c in provider.stream(prompt, config=config)]
+
+        assert [c.usage for c in results if c.usage is not None] == [
+            TokenUsage(input_tokens=400, output_tokens=50)
+        ]
+        assert results[-1].finish_reason == FinishReason.STOP
 
     async def test_stream_with_no_events(self, mocker):
         mock_anthropic = mocker.patch(
@@ -601,7 +1009,8 @@ class TestAnthropicLLMStream:
 
         assert len(results) == 1
         assert results[0].delta == ""
-        assert results[0].finish_reason == FinishReason.STOP
+        assert results[0].usage == TokenUsage()
+        assert results[0].finish_reason == FinishReason.UNKNOWN
 
     async def test_stream_with_tools_yields_tool_call_deltas(self, mocker):
         class _Input(BaseModel):
@@ -637,6 +1046,11 @@ class TestAnthropicLLMStream:
                 ),
             ),
             SimpleNamespace(type="content_block_stop", index=0),
+            SimpleNamespace(
+                type="message_delta",
+                delta=SimpleNamespace(stop_reason="tool_use"),
+                usage=SimpleNamespace(input_tokens=None, output_tokens=3),
+            ),
         ]
 
         async def _gen():
@@ -660,6 +1074,7 @@ class TestAnthropicLLMStream:
         assert deltas[0].id == "call_1"
         assert deltas[0].name == "search"
         assert deltas[1].arguments_delta == '{"query": "hi"}'
+        assert results[-1].finish_reason == FinishReason.TOOL_CALL
 
 
 class TestAnthropicLLMBatch:
@@ -679,7 +1094,7 @@ class TestAnthropicLLMBatch:
             )
         )
 
-        provider = AnthropicLLM(_creds())
+        provider = AnthropicLLM(_creds(), model="claude-sonnet-4-6")
         requests = [
             BatchRequest(
                 custom_id="r1", prompt=Prompt(messages=[UserMessage(content="Hi")])
@@ -745,8 +1160,11 @@ class TestAnthropicLLMBatch:
         mock_client.messages.batches.results = AsyncMock(return_value=_gen())
 
         provider = AnthropicLLM(_creds())
-        results = await provider.fetch_batch_results("batch_1")
+        with usage_budget() as budget:
+            results = await provider.fetch_batch_results("batch_1")
 
+        assert budget.usage.requests == 1
+        assert budget.usage.tokens.total_tokens == 2
         assert results[0].custom_id == "r1"
         assert results[0].response is not None
         assert results[0].response.message.content == "hi"

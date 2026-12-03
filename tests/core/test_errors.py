@@ -1,5 +1,3 @@
-import logging
-
 import pytest
 from pydantic import SecretStr
 
@@ -16,8 +14,9 @@ from agent_platform.core.errors import (
     NotFoundError,
     PlatformError,
     ProviderError,
+    RecordFormatError,
+    UnsupportedFormatVersionError,
     ValidationError,
-    catch_noraise,
     error_logged,
     require_secret,
 )
@@ -102,6 +101,10 @@ class TestErrorHierarchy:
 
     def test_missing_credential_error(self):
         assert issubclass(MissingCredentialError, PlatformError)
+
+    def test_record_format_errors_are_validation_errors(self):
+        assert issubclass(RecordFormatError, ValidationError)
+        assert issubclass(UnsupportedFormatVersionError, RecordFormatError)
 
 
 class TestRequireSecret:
@@ -223,15 +226,3 @@ class TestErrorLoggedNoReRaise:
 
         with pytest.raises(ValueError, match="boom"):
             raises_raw()
-
-
-class TestCatchNoraise:
-    def test_passthrough_on_success(self):
-        logger = logging.getLogger("test")
-        with catch_noraise(logger, fallback=42, context_msg="parse"):
-            pass
-
-    def test_does_not_leak_exception(self):
-        logger = logging.getLogger("test")
-        with catch_noraise(logger, fallback=42, context_msg="parse"):
-            raise ValueError("bad")

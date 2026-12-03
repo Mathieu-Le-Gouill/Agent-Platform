@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
@@ -27,6 +27,10 @@ class ToolCall(BaseModel, frozen=True):
     id: str
     name: str
     arguments: dict[str, Any]
+    # Set when the model's streamed argument text was not a JSON object;
+    # `arguments` is then `{}` and the registry rejects the call instead of
+    # running the tool with empty arguments.
+    arguments_error: str | None = None
 
 
 class ToolResult(BaseModel, frozen=True):
@@ -65,7 +69,7 @@ ContentBlock = Annotated[
 class BaseMessage(BaseModel):
     role: MessageRole
     id: UUID = Field(default_factory=uuid4)
-    created_at: datetime = Field(default_factory=datetime.now)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     language: Language | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
 

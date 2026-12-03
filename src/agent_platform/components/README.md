@@ -15,12 +15,11 @@ Unlike an Integration (which implements a `core/interfaces` ABC for a specific l
 `components/base.py` defines:
 
 ```python
-class Component(ABC, Generic[Out]):
+class Component(ABC, Generic[InputT, OutputT]):
     @abstractmethod
-    async def arun(self, input: In) -> Out: ...
+    async def arun(self, input: InputT) -> OutputT: ...
 
-    def run(self, input: In) -> Out:
-        return asyncio.run(self.arun(input))
+    def run(self, input: InputT) -> OutputT: ...
 ```
 
 Every component receives typed input and returns typed output. The sync `run()` is a convenience wrapper around `arun()`.
@@ -66,19 +65,15 @@ components/
 │   ├── embed_classifier/              # Embedding-based classifier
 │   │   ├── component.py
 │   │   └── config.py
-│   ├── llm_classifier/                # LLM-based classifier with pluggable strategies
-│   │   ├── component.py
-│   │   ├── config.py
-│   │   └── strategies/
-│   │       ├── zero_shot.py
-│   │       ├── few_shot.py
-│   │       ├── sentiment.py
-│   │       └── text_classification.py
 │   └── similarity_scorer/
 │       └── component.py               # Chunks × label vectors → ClassificationResult (pure logic)
 └── generation/
-    └── generator/
-        └── component.py               # (Prompt, config) → LLMResponse (wraps BaseLLMProvider)
+    ├── generator/
+    │   └── component.py               # (Prompt, config) → LLMResponse (wraps BaseLLMProvider)
+    └── llm_task/
+        ├── component.py               # LLMTask[T]: (text, config) → StructuredResult[T], one instruction + one output type
+        ├── classify.py                # classify_task(): labels as a JSON-schema enum, single or multi label, few-shot examples
+        └── summarize.py               # summarize_task(): text → summary
 ```
 
 ## Component Patterns
@@ -107,7 +102,7 @@ class Embedder(Component[EmbedderInput[EmbedConfigT], EmbeddingResponse]):
         return await self._backend.aembed_document(chunks, config)
 ```
 
-Every component in this directory follows this shape: `Chunker`, `Embedder`, `Generator`, `Loader`, `Reranker`, `VectorSearch`, `SemanticChunker`, `ContextualChunker`, `LLMClassifier`, `OCR`, `SpeechToText`, `Dataset`. `EmbeddingClassifier` and `SimilarityScorer` already took config per call (they compose other components rather than wrap a single backend) and needed no change.
+Every component in this directory follows this shape: `Chunker`, `Embedder`, `Generator`, `Loader`, `Reranker`, `VectorSearch`, `SemanticChunker`, `ContextualChunker`, `LLMTask`, `OCR`, `SpeechToText`, `Dataset`. `EmbeddingClassifier` and `SimilarityScorer` already took config per call (they compose other components rather than wrap a single backend) and needed no change.
 
 Locking config into `__init__` ties one component instance to one config, when the whole point of constructor injection is to reuse the same instance with a different config each call, the same reason integration providers never store config on `self` either.
 
@@ -129,6 +124,10 @@ No backend, all logic is self-contained.
 class SimilarityScorer(Component[SimilarityInput, ClassificationResult]):
     async def arun(self, input) -> ClassificationResult: ...
 ```
+
+### Reranker batching
+
+`Reranker` splits its items into `batch_size` batches but returns one global ranking. With `config=None` it uses the backend's `BaseReranker.default_config()` (every bundled provider implements it); a backend that doesn't (the base raises `NotImplementedError`) gets one call with every item and no client-side batching. With more than one batch, it calls the backend with `return_scores=True, normalize_scores=False, top_k=None`, merges every batch on the raw scores, normalizes them if the caller asked, then applies the caller's `top_k`. A single batch forwards the caller's config unchanged; `cohere`, `jina` and `voyage` cut to `top_k` server-side and normalize over those results only, so with them a normalized score can differ between one batch and several (the ranking does not). A backend must therefore return a raw score on every chunk under that config. A missing score raises `ProviderError`. The merge assumes a provider's relevance score depends only on the query and the document, not on the other documents in the call. Listwise models such as Jina's default `jina-reranker-v3` score all candidates in one shared context (jina.ai/models/jina-reranker-v3), so with them a ranking across batches is only approximate; keep `batch_size` above the item count for an exact one.
 
 ## How to Extend
 
@@ -154,5 +153,5 @@ No `__init__.py`, callers import `components.<stage>.<name>.component` directly.
 - Configs are typed Pydantic models
 - Config always goes into the `arun()` input alongside the data as a `(data, config)` tuple, never into `__init__`, see "Where config lives" above
 - Errors are translated to `core/errors.py` types
-- Components may import from `core/`, `integrations/`, and `components/`, never from `pipelines/` or `agents/`
+- Components may import from `core/`, `integrations/`, `components/` and `utils/`, never from `pipelines/`, `agents/`, `workflows/` or `evals/`
 - Every component is a directory under a stage folder (`components/<stage>/<name>/component.py`), no flat-file components, matching `integrations/<domain>/<provider>/`'s layout

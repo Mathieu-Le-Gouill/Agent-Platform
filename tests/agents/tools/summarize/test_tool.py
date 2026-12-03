@@ -1,9 +1,8 @@
-from unittest.mock import AsyncMock
-
 import pytest
 from pydantic import ValidationError
 
 from agent_platform.agents.tools import SummarizeInput, SummarizeTool, ToolError
+from agent_platform.core.errors import ProviderError
 from agent_platform.core.interfaces.llm.response import LLMResponse
 from agent_platform.core.schemas.message import AssistantMessage
 from agent_platform.core.schemas.token import TokenUsage
@@ -18,15 +17,8 @@ def _response(text: str) -> LLMResponse:
 
 
 @pytest.fixture
-def mock_llm():
-    llm = AsyncMock()
-    llm.agenerate = AsyncMock(return_value=_response("A short summary."))
-    return llm
-
-
-@pytest.fixture
-def tool(mock_llm):
-    return SummarizeTool(llm=mock_llm)
+def tool(fake_llm):
+    return SummarizeTool(llm=fake_llm)
 
 
 class TestSummarizeInput:
@@ -49,25 +41,27 @@ class TestSummarizeTool:
         assert tool.name == "summarize"
         assert tool.description
 
-    async def test_run_success(self, tool, mock_llm):
+    async def test_run_success(self, tool, fake_llm):
+        fake_llm.script(_response("A short summary."))
         result = await tool.run(text="some long text")
         assert result == "A short summary."
-        mock_llm.agenerate.assert_awaited_once()
-        prompt = mock_llm.agenerate.await_args.args[0]
+        assert len(fake_llm.calls) == 1
+        prompt = fake_llm.calls[0].prompt
         assert prompt.last_user_message().text == "some long text"
 
-    async def test_run_with_max_words_in_system_prompt(self, tool, mock_llm):
+    async def test_run_with_max_words_in_system_prompt(self, tool, fake_llm):
+        fake_llm.script(_response("A short summary."))
         await tool.run(text="some long text", max_words=20)
-        prompt = mock_llm.agenerate.await_args.args[0]
+        prompt = fake_llm.calls[-1].prompt
         assert "20 words" in prompt.system_prompt()
 
-    async def test_run_provider_error_wrapped(self, tool, mock_llm):
-        mock_llm.agenerate = AsyncMock(side_effect=RuntimeError("boom"))
+    async def test_run_provider_error_wrapped(self, tool, fake_llm):
+        fake_llm.script(ProviderError("boom"))
         with pytest.raises(ToolError, match="Summarization failed"):
             await tool.run(text="some long text")
 
-    async def test_run_empty_response_raises(self, tool, mock_llm):
-        mock_llm.agenerate = AsyncMock(return_value=_response(""))
+    async def test_run_empty_response_raises(self, tool, fake_llm):
+        fake_llm.script(*[_response("")] * 2)
         with pytest.raises(ToolError, match="no content"):
             await tool.run(text="some long text")
 

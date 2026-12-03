@@ -1,6 +1,17 @@
 import pytest
 
+from agent_platform.core.cost import ModelPricing, StaticPricingTable
+from agent_platform.core.errors import ConfigError, ProviderError
 from agent_platform.core.persistence import InMemoryCheckpointer
+from agent_platform.core.schemas.message import Prompt
+from agent_platform.core.schemas.usage import Usage
+from agent_platform.core.usage import (
+    UsageLimitExceeded,
+    UsageLimits,
+    active_tallies,
+    usage_budget,
+)
+from agent_platform.integrations.persistence import SQLiteCheckpointer
 from agent_platform.workflows.errors import (
     WorkflowExecutionError,
     WorkflowValidationError,
@@ -8,6 +19,7 @@ from agent_platform.workflows.errors import (
 from agent_platform.workflows.graph import END, WorkflowGraph
 from agent_platform.workflows.nodes.router import FALSE, TRUE, binary_router
 from agent_platform.workflows.state import WorkflowCheckpoint, WorkflowState
+from tests.helpers.llm import FakeLLMProvider, usage_response
 
 
 class CounterState(WorkflowState):
@@ -199,12 +211,287 @@ class TestCheckpointingAndResume:
         assert states[0].log == ("inc", "double")
 
     @pytest.mark.asyncio
+    async def test_an_interrupted_run_resumes_from_sqlite_after_a_restart(
+        self, tmp_path
+    ):
+        db = tmp_path / "runs.db"
+        record_type = WorkflowCheckpoint[CounterState]
+        workflow = _build_linear_graph().compile()
+        async for _ in workflow.arun(
+            CounterState(),
+            checkpointer=SQLiteCheckpointer(db, record_type, namespace="runs"),
+            run_id="run-sqlite",
+        ):
+            break  # interrupted right after "increment"
+
+        restarted = SQLiteCheckpointer(db, record_type, namespace="runs")
+        saved = await restarted.load("run-sqlite")
+        states = [s async for s in workflow.resume("run-sqlite", restarted)]
+
+        assert saved == record_type(
+            next_node="double", state=CounterState(count=1, log=("inc",)), steps=1
+        )
+        assert [s.count for s in states] == [2]
+        assert states[0].log == ("inc", "double")
+
+    @pytest.mark.asyncio
     async def test_resume_with_no_checkpoint_raises(self):
         workflow = _build_linear_graph().compile()
         checkpointer = InMemoryCheckpointer()
         with pytest.raises(WorkflowExecutionError, match="no checkpoint"):
             async for _ in workflow.resume("missing-run", checkpointer):
                 pass
+
+    @pytest.mark.asyncio
+    async def test_resume_after_a_completed_run_yields_nothing(self):
+        workflow = _build_linear_graph().compile()
+        checkpointer = InMemoryCheckpointer()
+        async for _ in workflow.arun(
+            CounterState(), checkpointer=checkpointer, run_id="done"
+        ):
+            pass
+
+        states = [state async for state in workflow.resume("done", checkpointer)]
+
+        assert states == []
+
+    @pytest.mark.asyncio
+    async def test_resume_at_an_unknown_node_raises(self):
+        workflow = _build_linear_graph().compile()
+        checkpointer = InMemoryCheckpointer()
+        await checkpointer.save(
+            "bad", WorkflowCheckpoint(next_node="ghost", state=CounterState())
+        )
+
+        with pytest.raises(WorkflowExecutionError, match="ghost"):
+            async for _ in workflow.resume("bad", checkpointer):
+                pass
+
+    @pytest.mark.asyncio
+    async def test_max_steps_counts_across_resumes(self):
+        graph: WorkflowGraph[CounterState] = WorkflowGraph(CounterState)
+        graph.add_node("increment", _increment)
+        graph.set_entry_point("increment")
+        graph.add_edge("increment", "increment")
+        workflow = graph.compile(max_steps=3)
+        checkpointer = InMemoryCheckpointer()
+
+        # Interrupt the run after 2 steps.
+        seen = 0
+        async for _ in workflow.arun(
+            CounterState(), checkpointer=checkpointer, run_id="loop"
+        ):
+            seen += 1
+            if seen == 2:
+                break
+
+        resumed = 0
+        with pytest.raises(WorkflowExecutionError, match="max_steps"):
+            async for _ in workflow.resume("loop", checkpointer):
+                resumed += 1
+
+        assert resumed == 1
+
+    def test_checkpoint_saved_before_steps_existed_still_loads(self):
+        checkpoint = WorkflowCheckpoint[CounterState].model_validate(
+            {"next_node": "double", "state": {"count": 1}}
+        )
+
+        assert checkpoint.steps == 0
+
+
+_PRICING = StaticPricingTable(
+    {"fake-model": ModelPricing(input_per_1k=1.0, output_per_1k=1.0)}
+)
+
+
+def _model_graph(llm: FakeLLMProvider, *, fail_second: bool = False):
+    """`ask` then `ask_again`, each one model call (10 in, 5 out)."""
+
+    async def ask(state: CounterState) -> CounterState:
+        await llm.agenerate(Prompt.build(system="hi"))
+        return state.model_copy(update={"count": state.count + 1})
+
+    async def ask_again(state: CounterState) -> CounterState:
+        await llm.agenerate(Prompt.build(system="hi"))
+        if fail_second:
+            raise RuntimeError("node broke after paying")
+        return state.model_copy(update={"count": state.count + 1})
+
+    graph: WorkflowGraph[CounterState] = WorkflowGraph(CounterState)
+    graph.add_node("ask", ask)
+    graph.add_node("ask_again", ask_again)
+    graph.set_entry_point("ask")
+    graph.add_edge("ask", "ask_again")
+    graph.add_edge("ask_again", END)
+    return graph
+
+
+def _answers(n: int) -> list:
+    return [usage_response("ok") for _ in range(n)]
+
+
+class _FailingSaves(InMemoryCheckpointer):
+    def __init__(self, fail_from: int) -> None:
+        super().__init__()
+        self._saves = 0
+        self._fail_from = fail_from
+
+    async def save(self, key, state) -> None:
+        self._saves += 1
+        if self._saves >= self._fail_from:
+            raise ProviderError("database is locked")
+        await super().save(key, state)
+
+
+class TestWorkflowUsage:
+    async def test_each_checkpoint_stores_the_runs_usage_so_far(self):
+        workflow = _model_graph(FakeLLMProvider(_answers(2))).compile()
+        checkpointer = InMemoryCheckpointer()
+        saved_requests = []
+
+        async for _ in workflow.arun(
+            CounterState(), checkpointer=checkpointer, run_id="r"
+        ):
+            saved = await checkpointer.load("r")
+            saved_requests.append(saved.usage.requests)
+            assert active_tallies() == ()  # not leaked to the consumer
+
+        assert saved_requests == [1, 2]
+        assert saved.usage.tokens.total_tokens == 30
+
+    async def test_a_budget_around_the_run_counts_every_node(self):
+        workflow = _model_graph(FakeLLMProvider(_answers(2))).compile()
+
+        with usage_budget() as budget:
+            async for _ in workflow.arun(CounterState()):
+                pass
+
+        assert budget.usage.requests == 2
+
+    async def test_a_failed_node_saves_what_it_spent_and_is_retried_on_resume(self):
+        llm = FakeLLMProvider(_answers(2))
+        workflow = _model_graph(llm, fail_second=True).compile()
+        checkpointer = InMemoryCheckpointer()
+
+        with pytest.raises(RuntimeError, match="after paying"):
+            async for _ in workflow.arun(
+                CounterState(), checkpointer=checkpointer, run_id="r"
+            ):
+                pass
+
+        saved = await checkpointer.load("r")
+        assert saved == WorkflowCheckpoint(
+            next_node="ask_again",
+            state=CounterState(count=1),
+            steps=1,
+            usage=saved.usage,
+        )
+        assert saved.usage.requests == 2
+
+    async def test_a_failed_save_after_a_node_failure_keeps_the_node_error(
+        self, caplog
+    ):
+        workflow = _model_graph(
+            FakeLLMProvider(_answers(2)), fail_second=True
+        ).compile()
+
+        with pytest.raises(RuntimeError, match="after paying"):
+            async for _ in workflow.arun(
+                CounterState(), checkpointer=_FailingSaves(fail_from=2), run_id="r"
+            ):
+                pass
+
+        assert "Could not save the checkpoint of workflow run 'r'" in caplog.text
+
+    async def test_resume_adds_the_stored_usage_to_its_budgets(self):
+        llm = FakeLLMProvider(_answers(1))
+        workflow = _model_graph(llm).compile()
+        checkpointer = InMemoryCheckpointer()
+        await checkpointer.save(
+            "r",
+            WorkflowCheckpoint(
+                next_node="ask_again",
+                state=CounterState(count=1),
+                steps=1,
+                usage=Usage(requests=3),
+            ),
+        )
+
+        with usage_budget(UsageLimits(request_limit=3)) as budget:
+            with pytest.raises(UsageLimitExceeded):
+                async for _ in workflow.resume("r", checkpointer):
+                    pass
+
+        assert budget.usage.requests == 3
+        assert llm.calls == []
+
+    async def test_a_resumed_run_keeps_counting_from_the_stored_usage(self):
+        workflow = _model_graph(FakeLLMProvider(_answers(1))).compile()
+        checkpointer = InMemoryCheckpointer()
+        await checkpointer.save(
+            "r",
+            WorkflowCheckpoint(
+                next_node="ask_again",
+                state=CounterState(count=1),
+                steps=1,
+                usage=Usage(requests=3),
+            ),
+        )
+
+        async for _ in workflow.resume("r", checkpointer):
+            pass
+
+        saved = await checkpointer.load("r")
+        assert saved.usage.requests == 4
+
+    async def test_checkpoints_store_cost_with_the_compiled_estimator(self):
+        workflow = _model_graph(FakeLLMProvider(_answers(2))).compile(
+            cost_estimator=_PRICING
+        )
+        checkpointer = InMemoryCheckpointer()
+
+        with usage_budget(UsageLimits(cost_limit=1.0), cost_estimator=_PRICING):
+            async for _ in workflow.arun(
+                CounterState(), checkpointer=checkpointer, run_id="r"
+            ):
+                pass
+
+        saved = await checkpointer.load("r")
+        assert saved.usage.cost == pytest.approx(0.03)
+
+    @pytest.mark.parametrize("resume", [False, True])
+    async def test_a_checkpointed_run_under_a_cost_limit_needs_an_estimator(
+        self, resume
+    ):
+        llm = FakeLLMProvider(_answers(2))
+        workflow = _model_graph(llm).compile()
+        checkpointer = InMemoryCheckpointer()
+        await checkpointer.save(
+            "r", WorkflowCheckpoint(next_node="ask", state=CounterState())
+        )
+
+        with usage_budget(UsageLimits(cost_limit=1.0), cost_estimator=_PRICING):
+            with pytest.raises(ConfigError, match="compile\\(cost_estimator"):
+                states = (
+                    workflow.resume("r", checkpointer)
+                    if resume
+                    else workflow.arun(
+                        CounterState(), checkpointer=checkpointer, run_id="r"
+                    )
+                )
+                async for _ in states:
+                    pass
+
+        assert llm.calls == []
+
+    async def test_an_unsaved_run_under_a_cost_limit_needs_no_estimator(self):
+        workflow = _model_graph(FakeLLMProvider(_answers(2))).compile()
+
+        with usage_budget(UsageLimits(cost_limit=1.0), cost_estimator=_PRICING):
+            states = [s async for s in workflow.arun(CounterState())]
+
+        assert states[-1].count == 2
 
 
 class TestNodeTracing:

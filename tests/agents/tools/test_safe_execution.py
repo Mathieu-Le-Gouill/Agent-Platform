@@ -3,7 +3,9 @@ from pydantic import BaseModel, Field
 
 from agent_platform.agents.tools.base import Tool, ToolError
 from agent_platform.agents.tools.safe_execution import safe_call, safe_stream
+from agent_platform.core.errors import ProviderError
 from agent_platform.core.schemas import model_schema
+from agent_platform.core.usage import Usage, UsageLimitExceeded
 
 # ---------------------------------------------------------------------------
 # safe_call
@@ -42,6 +44,50 @@ class TestSafeCall:
 
         with pytest.raises(ToolError, match="Provider execution failed"):
             await safe_call(raises())
+
+
+class TestRetryableFromCause:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("retryable", [True, False])
+    async def test_safe_call_keeps_platform_cause_retryable(self, retryable):
+        async def raises():
+            raise ProviderError("cause", retryable=retryable)
+
+        with pytest.raises(ToolError) as info:
+            await safe_call(raises())
+        assert info.value.retryable is retryable
+
+    @pytest.mark.asyncio
+    async def test_safe_call_non_platform_cause_not_retryable(self):
+        async def raises():
+            raise ValueError("bug")
+
+        with pytest.raises(ToolError) as info:
+            await safe_call(raises())
+        assert info.value.retryable is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("retryable", [True, False])
+    async def test_safe_stream_keeps_platform_cause_retryable(self, retryable):
+        async def gen():
+            raise ProviderError("cause", retryable=retryable)
+            yield  # pragma: no cover
+
+        with pytest.raises(ToolError) as info:
+            async for _ in safe_stream(gen()):
+                pass
+        assert info.value.retryable is retryable
+
+    @pytest.mark.asyncio
+    async def test_safe_stream_non_platform_cause_not_retryable(self):
+        async def gen():
+            raise ValueError("bug")
+            yield  # pragma: no cover
+
+        with pytest.raises(ToolError) as info:
+            async for _ in safe_stream(gen()):
+                pass
+        assert info.value.retryable is False
 
 
 class TestSafeStream:
@@ -85,6 +131,35 @@ class TestSafeStream:
         with pytest.raises(ToolError, match="Provider execution failed"):
             async for _ in safe_stream(gen()):
                 pass
+
+
+class TestUsageLimitPassesThrough:
+    def _error(self) -> UsageLimitExceeded:
+        return UsageLimitExceeded(
+            "limit", scope="run", limit_name="request_limit", limit=1, usage=Usage()
+        )
+
+    async def test_safe_call(self):
+        error = self._error()
+
+        async def raises():
+            raise error
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            await safe_call(raises())
+        assert caught.value is error
+
+    async def test_safe_stream(self):
+        error = self._error()
+
+        async def gen():
+            raise error
+            yield  # pragma: no cover
+
+        with pytest.raises(UsageLimitExceeded) as caught:
+            async for _ in safe_stream(gen()):
+                pass
+        assert caught.value is error
 
 
 # ---------------------------------------------------------------------------

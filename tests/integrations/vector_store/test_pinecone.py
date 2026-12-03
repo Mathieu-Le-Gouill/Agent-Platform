@@ -217,6 +217,23 @@ class TestPineconeAdd:
         store._index.assert_not_called()
 
 
+class TestPineconeNamespace:
+    async def test_add_delete_and_search_forward_namespace(self):
+        store = PineconeStore.__new__(PineconeStore)
+        mock_index = _mock_index()
+        mock_index.query.return_value = SimpleNamespace(matches=[])
+        store._index = AsyncMock(return_value=mock_index)
+        config = PineconeConfig(namespace="tenant-a")
+
+        await store.add([TextChunk(text="hi", index=0)], [[0.1]], config=config)
+        await store.delete([uuid4()], config=config)
+        await store.search_with_scores(query_vector=[0.1], config=config)
+
+        assert mock_index.upsert.call_args.kwargs["namespace"] == "tenant-a"
+        assert mock_index.delete.call_args.kwargs["namespace"] == "tenant-a"
+        assert mock_index.query.call_args.kwargs["namespace"] == "tenant-a"
+
+
 class TestPineconeDelete:
     async def test_deletes_by_ids(self):
         store = PineconeStore.__new__(PineconeStore)
@@ -235,6 +252,41 @@ class TestPineconeDelete:
         store._index = AsyncMock()
         await store.delete([], config=PineconeConfig())
         store._index.assert_not_called()
+
+
+class TestPineconeWriteErrors:
+    async def test_add_retries_transient_failure_then_succeeds(self, no_retry_sleep):
+        store = PineconeStore.__new__(PineconeStore)
+        mock_index = _mock_index()
+        mock_index.upsert.side_effect = [ConnectionError("transient"), None]
+        store._index = AsyncMock(return_value=mock_index)
+
+        await store.add([TextChunk(text="a", index=0)], [[0.1]], PineconeConfig())
+
+        assert mock_index.upsert.await_count == 2
+
+    async def test_add_rejects_fewer_vectors_than_documents(self, no_retry_sleep):
+        store = PineconeStore.__new__(PineconeStore)
+        mock_index = _mock_index()
+        store._index = AsyncMock(return_value=mock_index)
+
+        with pytest.raises(ProviderError, match="Vector store add failed"):
+            await store.add(
+                [TextChunk(text="a", index=0), TextChunk(text="b", index=1)],
+                [[0.1]],
+                PineconeConfig(),
+            )
+        mock_index.upsert.assert_not_awaited()
+
+    async def test_delete_translates_failure_after_retries(self, no_retry_sleep):
+        store = PineconeStore.__new__(PineconeStore)
+        mock_index = _mock_index()
+        mock_index.delete.side_effect = ConnectionError("down")
+        store._index = AsyncMock(return_value=mock_index)
+
+        with pytest.raises(ProviderError, match="Vector store delete failed"):
+            await store.delete([uuid4()], PineconeConfig())
+        assert mock_index.delete.await_count == 3
 
 
 class TestPineconeSearch:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable, Sequence
 from typing import Any
 from uuid import uuid4
 
@@ -9,6 +11,7 @@ from agent_platform.core.interfaces.llm.response import (
     LLMResponse,
     ResponseFormat,
 )
+from agent_platform.core.interfaces.llm.tool_spec import ToolSpec
 from agent_platform.core.schemas.message import (
     AssistantMessage,
     AudioBlock,
@@ -24,6 +27,12 @@ from agent_platform.core.schemas.message import (
 )
 from agent_platform.core.schemas.token import TokenUsage
 from agent_platform.integrations.llm._finish_reason import to_finish_reason
+from agent_platform.integrations.llm._generic_fields import (
+    levels_for_model,
+    nearest_level,
+    warn_unsupported,
+)
+from agent_platform.integrations.llm._media import audio_format_name, image_mime_type
 from agent_platform.integrations.llm.google.config import GoogleGenerationConfig
 
 __all__ = [
@@ -32,7 +41,30 @@ __all__ = [
     "from_native_response",
     "to_native_config",
     "to_native_contents",
+    "usage_from_native",
 ]
+
+logger = logging.getLogger(__name__)
+
+# `thinking_level` values each model accepts, by longest model-id prefix.
+# https://aistudio.google.com/docs/thinking (model table). The docs also list
+# `xhigh` for gemini-4-neon and gemini-4-hydrogen, but `types.ThinkingLevel`
+# in the installed google-genai has no such value, so those map `xhigh` to
+# `high`. A model matching no prefix gets the four levels the SDK can send.
+_LOW_TO_HIGH = frozenset({"low", "medium", "high"})
+_MINIMAL_TO_HIGH = frozenset({"minimal", "low", "medium", "high"})
+_THINKING_LEVELS: dict[str, frozenset[str]] = {
+    "gemini-4": _LOW_TO_HIGH,
+    "gemini-3.8-flash": _LOW_TO_HIGH,
+    "gemini-3.6-flash": _MINIMAL_TO_HIGH,
+    "gemini-3.5-flash-lite": _MINIMAL_TO_HIGH,
+    "gemini-3.1-flash-lite": _MINIMAL_TO_HIGH,
+    "gemini-3.1-flash-lite-image": frozenset({"minimal", "high"}),
+    "gemini-3.1-pro": _LOW_TO_HIGH,
+    "gemini-3-flash": _MINIMAL_TO_HIGH,
+    "gemini-3-pro": frozenset({"low", "high"}),
+    "gemini-2.5": _LOW_TO_HIGH,
+}
 
 
 def block_to_native_part(block: ContentBlock) -> types.Part:
@@ -42,16 +74,13 @@ def block_to_native_part(block: ContentBlock) -> types.Part:
         case ImageBlock():
             if isinstance(block.image, str):
                 return types.Part.from_uri(file_uri=block.image, mime_type="image/png")
-            mime = (
-                f"image/{block.image.format.value}"
-                if block.image.format
-                else "image/png"
-            )
-            return types.Part.from_bytes(data=block.image.content, mime_type=mime)
-        case AudioBlock():
-            mime = block.audio.format.value if block.audio.format else "wav"
             return types.Part.from_bytes(
-                data=block.audio.content, mime_type=f"audio/{mime}"
+                data=block.image.content, mime_type=image_mime_type(block.image)
+            )
+        case AudioBlock():
+            return types.Part.from_bytes(
+                data=block.audio.content,
+                mime_type=f"audio/{audio_format_name(block.audio)}",
             )
 
 
@@ -106,8 +135,8 @@ def to_native_contents(
 def to_native_config(
     config: GoogleGenerationConfig,
     system: str | None,
-    tools: list[Any] | None,
-    tool_to_schema: Any,
+    tools: Sequence[ToolSpec] | None,
+    tool_to_schema: Callable[[ToolSpec], types.Tool],
 ) -> types.GenerateContentConfig:
     kwargs: dict[str, Any] = {}
     if config.temperature is not None:
@@ -130,11 +159,11 @@ def to_native_config(
         kwargs["system_instruction"] = system
     if tools:
         kwargs["tools"] = [tool_to_schema(t) for t in tools]
-    if config.thinking_budget is not None:
-        kwargs["thinking_config"] = types.ThinkingConfig(
-            thinking_budget=config.thinking_budget,
-            include_thoughts=config.include_thoughts,
-        )
+        if config.parallel_tool_calls is not None:
+            warn_unsupported("google", "parallel_tool_calls")
+    thinking = _thinking_config(config)
+    if thinking is not None:
+        kwargs["thinking_config"] = thinking
 
     match config.response_format:
         case ResponseFormat.TEXT:
@@ -153,6 +182,28 @@ def to_native_config(
     return types.GenerateContentConfig(**kwargs)
 
 
+def usage_from_native(
+    usage: types.GenerateContentResponseUsageMetadata | None,
+) -> TokenUsage:
+    """Read Gemini usage metadata; `None` reads as zero.
+
+    Gemini reports thinking (`thoughts_token_count`, billed as output) and the
+    prompt of built-in tool calls (`tool_use_prompt_token_count`, billed as
+    input) apart from the candidate and prompt counts, so both are added.
+    `prompt_token_count` already includes cached content.
+    """
+    if usage is None:
+        return TokenUsage()
+    thoughts = usage.thoughts_token_count or 0
+    return TokenUsage(
+        input_tokens=(usage.prompt_token_count or 0)
+        + (usage.tool_use_prompt_token_count or 0),
+        output_tokens=(usage.candidates_token_count or 0) + thoughts,
+        reasoning_tokens=thoughts,
+        cache_read_tokens=usage.cached_content_token_count or 0,
+    )
+
+
 def from_native_response(
     response: types.GenerateContentResponse, model: str
 ) -> LLMResponse:
@@ -160,7 +211,8 @@ def from_native_response(
     content = candidate.content if candidate else None
     parts = content.parts if content else []
 
-    text_parts = [part.text for part in (parts or []) if part.text]
+    # A thought part (`include_thoughts`) is the model's reasoning summary, not the answer.
+    text_parts = [part.text for part in (parts or []) if part.text and not part.thought]
     tool_calls = [
         ToolCall(
             id=part.function_call.id or uuid4().hex,
@@ -171,15 +223,33 @@ def from_native_response(
         if part.function_call
     ]
 
-    usage = response.usage_metadata
-
     return LLMResponse(
         message=AssistantMessage(content="".join(text_parts), tool_calls=tool_calls),
-        usage=TokenUsage(
-            input_tokens=(usage.prompt_token_count or 0) if usage else 0,
-            output_tokens=(usage.candidates_token_count or 0) if usage else 0,
-        ),
-        model=model,
+        usage=usage_from_native(response.usage_metadata),
+        model=response.model_version or model,
         finish_reason=to_finish_reason(candidate.finish_reason if candidate else None),
         response_id=response.response_id,
+    )
+
+
+def _thinking_config(config: GoogleGenerationConfig) -> types.ThinkingConfig | None:
+    """Returns the thinking config: the provider budget, else the generic level.
+
+    The generic level is clamped to the `thinking_level` values the model
+    accepts.
+    """
+    if config.thinking_budget is not None:
+        return types.ThinkingConfig(
+            thinking_budget=config.thinking_budget,
+            include_thoughts=config.include_thoughts,
+        )
+    level = config.reasoning_effort
+    if level is None:
+        return None
+    supported = levels_for_model(config.model, _THINKING_LEVELS) or _MINIMAL_TO_HIGH
+    native_level = types.ThinkingLevel(
+        nearest_level("google", level, supported, config.model).upper()
+    )
+    return types.ThinkingConfig(
+        thinking_level=native_level, include_thoughts=config.include_thoughts
     )

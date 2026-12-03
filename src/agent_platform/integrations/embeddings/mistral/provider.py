@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Any
 
 from mistralai import Mistral
-from mistralai.models import EmbeddingResponseData
+from mistralai.models import EmbeddingResponse, EmbeddingResponseData
 
 from agent_platform.core.credentials import (
     ClientOptions,
@@ -14,7 +13,10 @@ from agent_platform.core.credentials import (
 )
 from agent_platform.core.errors import ProviderError, require_secret
 from agent_platform.integrations.credentials import MistralCredentials
-from agent_platform.integrations.embeddings._base import NativeEmbeddingProvider
+from agent_platform.integrations.embeddings._base import (
+    EmbedResult,
+    NativeEmbeddingProvider,
+)
 from agent_platform.integrations.embeddings.mistral.config import MistralEmbeddingConfig
 
 
@@ -57,20 +59,26 @@ class MistralEmbeddingProvider(NativeEmbeddingProvider[MistralEmbeddingConfig]):
         params.update(config.extra_params)
         return params
 
+    def _result(self, response: EmbeddingResponse) -> EmbedResult:
+        return EmbedResult(
+            [self._vector(data) for data in response.data],
+            response.usage.prompt_tokens,
+        )
+
     def _embed_sync(
         self, texts: list[str], config: MistralEmbeddingConfig
-    ) -> Sequence[list[float]]:
+    ) -> EmbedResult:
         client = self._client(config)
         response = client.embeddings.create(
             model=config.model, inputs=texts, **self._params(config)
         )
-        return [self._vector(data) for data in response.data]
+        return self._result(response)
 
     async def _embed_async(
         self, texts: list[str], config: MistralEmbeddingConfig
-    ) -> Sequence[list[float]]:
+    ) -> EmbedResult:
         client = self._client(config)
         response = await client.embeddings.create_async(
             model=config.model, inputs=texts, **self._params(config)
         )
-        return [self._vector(data) for data in response.data]
+        return self._result(response)

@@ -1,20 +1,22 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Any
 
 from openai import AsyncOpenAI, OpenAI
+from openai.types import CreateEmbeddingResponse
 
 from agent_platform.core.credentials import (
     ClientOptions,
     resolve_client_options,
     resolve_credentials,
-    resolve_max_retries,
     resolve_timeout,
 )
 from agent_platform.core.errors import require_secret
 from agent_platform.integrations.credentials import OpenAICredentials
-from agent_platform.integrations.embeddings._base import NativeEmbeddingProvider
+from agent_platform.integrations.embeddings._base import (
+    EmbedResult,
+    NativeEmbeddingProvider,
+)
 from agent_platform.integrations.embeddings.openai.config import OpenAIEmbeddingConfig
 
 
@@ -37,9 +39,8 @@ class OpenAIEmbeddingProvider(NativeEmbeddingProvider[OpenAIEmbeddingConfig]):
         )
         kwargs: dict[str, Any] = {
             "api_key": api_key.get_secret_value(),
-            "max_retries": resolve_max_retries(
-                config.max_retries, self._client_options
-            ),
+            # The platform's `with_retry` is the only retry layer.
+            "max_retries": 0,
         }
         if self._credentials.organization is not None:
             kwargs["organization"] = self._credentials.organization
@@ -65,20 +66,28 @@ class OpenAIEmbeddingProvider(NativeEmbeddingProvider[OpenAIEmbeddingConfig]):
         params.update(config.extra_params)
         return params
 
+    def _result(self, response: CreateEmbeddingResponse) -> EmbedResult:
+        # OpenAI-compatible servers behind a custom endpoint may omit `usage`.
+        usage = response.usage
+        return EmbedResult(
+            [data.embedding for data in response.data],
+            usage.prompt_tokens if usage is not None else None,
+        )
+
     def _embed_sync(
         self, texts: list[str], config: OpenAIEmbeddingConfig
-    ) -> Sequence[list[float]]:
+    ) -> EmbedResult:
         client = self._sync_client(config)
         response = client.embeddings.create(
             model=config.model, input=texts, **self._params(config)
         )
-        return [data.embedding for data in response.data]
+        return self._result(response)
 
     async def _embed_async(
         self, texts: list[str], config: OpenAIEmbeddingConfig
-    ) -> Sequence[list[float]]:
+    ) -> EmbedResult:
         client = self._client(config)
         response = await client.embeddings.create(
             model=config.model, input=texts, **self._params(config)
         )
-        return [data.embedding for data in response.data]
+        return self._result(response)

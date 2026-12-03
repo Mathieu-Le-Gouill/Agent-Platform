@@ -1,10 +1,13 @@
 from __future__ import annotations
 
-from typing import Generic, TypeVar
+from collections.abc import Mapping
+from typing import Any, ClassVar, Generic, TypeVar
 
 from pydantic import BaseModel, Field
 
+from agent_platform.core.codec import Upgrade
 from agent_platform.core.schemas.message import Message
+from agent_platform.core.schemas.usage import Usage
 
 __all__ = ["WorkflowState", "MessagesState", "HandoffState", "WorkflowCheckpoint"]
 
@@ -45,14 +48,30 @@ class HandoffState(MessagesState):
 StateT = TypeVar("StateT", bound=WorkflowState)
 
 
+def _zero_usage(payload: dict[str, Any]) -> dict[str, Any]:
+    """Format 1 stored no usage: what the run spent before is unknown, so 0."""
+    return {**payload, "usage": {}}
+
+
 class WorkflowCheckpoint(BaseModel, Generic[StateT]):
     """What `CompiledWorkflow.arun`/`resume` persist after each node.
 
     Captures the state at that point *and* which node runs next, so a
     resumed run knows where to continue rather than only what was last
     computed (a plain `Checkpointer[StateT]` recording only `state` couldn't
-    reconstruct control flow after a conditional edge).
+    reconstruct control flow after a conditional edge). A store backed by
+    `core/codec.py::RecordCodec` decodes it through the concrete
+    `WorkflowCheckpoint[MyState]` type and tags it with `FORMAT_VERSION`.
     """
+
+    FORMAT_VERSION: ClassVar[int] = 2
+    FORMAT_UPGRADES: ClassVar[Mapping[int, Upgrade]] = {1: _zero_usage}
 
     next_node: str
     state: StateT
+    # Nodes executed so far, so `max_steps` keeps counting across resumes.
+    # Defaults to 0 to keep checkpoints saved without it loadable.
+    steps: int = 0
+    # This workflow run's usage so far, every node and resume included; a
+    # resume adds it back to the usage budgets the resumed run is bound to.
+    usage: Usage = Field(default_factory=Usage)

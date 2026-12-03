@@ -1,12 +1,16 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from ollama import ResponseError
 from pydantic import BaseModel
+from pydantic import ValidationError as PydanticValidationError
 
 from agent_platform.agents.tools.base import Tool
 from agent_platform.core.credentials import ClientOptions
-from agent_platform.core.errors import ProviderError
+from agent_platform.core.errors import ConfigError, ProviderError
+from agent_platform.core.interfaces.llm.errors import LLMServedModelMismatchError
 from agent_platform.core.interfaces.llm.response import ResponseFormat
 from agent_platform.core.schemas.document import AudioDocument, ImageDocument
 from agent_platform.core.schemas.enums import AudioFormat, FinishReason, ImageFormat
@@ -22,6 +26,7 @@ from agent_platform.core.schemas.message import (
     ToolResult,
     UserMessage,
 )
+from agent_platform.core.schemas.token import TokenUsage
 from agent_platform.integrations.credentials import OllamaCredentials
 from agent_platform.integrations.llm.ollama.config import OllamaGenerationConfig
 from agent_platform.integrations.llm.ollama.mappers import (
@@ -49,8 +54,10 @@ def _response(
     prompt_eval_count: int = 0,
     eval_count: int = 0,
     done_reason: str | None = "stop",
+    model: str | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
+        model=model,
         message=SimpleNamespace(content=content, tool_calls=tool_calls),
         done_reason=done_reason,
         prompt_eval_count=prompt_eval_count,
@@ -74,6 +81,11 @@ class TestMessageContent:
         content, images = _message_content(msg)
         assert content == "describe this"
         assert images == ["https://x/y.png"]
+
+    def test_data_url_image_is_sent_as_raw_base64(self):
+        msg = UserMessage(content=[ImageBlock(image="data:image/png;base64,iVBORw0K")])
+        _, images = _message_content(msg)
+        assert images == ["iVBORw0K"]
 
     def test_image_document_base64(self):
         doc = ImageDocument(content=b"\x89PNG", format=ImageFormat.PNG)
@@ -185,6 +197,20 @@ class TestToNativeParams:
         result = _to_native_params(cfg)
         assert result == {"options": {}}
 
+    def test_unsupported_generic_fields_warn_and_are_not_sent(self, caplog):
+        cfg = OllamaGenerationConfig(reasoning_effort="low", parallel_tool_calls=True)
+        with caplog.at_level("WARNING"):
+            result = _to_native_params(cfg, has_tools=True)
+        assert result == {"options": {}}
+        assert "reasoning_effort is ignored" in caplog.text
+        assert "parallel_tool_calls is ignored" in caplog.text
+
+    def test_parallel_tool_calls_without_tools_does_not_warn(self, caplog):
+        cfg = OllamaGenerationConfig(parallel_tool_calls=True)
+        with caplog.at_level("WARNING"):
+            _to_native_params(cfg)
+        assert caplog.text == ""
+
     def test_with_fields(self):
         cfg = OllamaGenerationConfig(
             temperature=0.5,
@@ -264,6 +290,17 @@ class TestToNativeParams:
 
 
 class TestFromNative:
+    def test_model_is_the_one_the_vendor_served(self):
+        response = _response("Hi", model="llama3.2:3b-instruct")
+        result = _from_native_response(response, model="llama3.2")
+        assert result.model == "llama3.2:3b-instruct"
+
+    @pytest.mark.parametrize("served", [None, ""])
+    def test_model_falls_back_to_requested_without_a_served_id(self, served):
+        response = _response("Hi", model=served)
+        result = _from_native_response(response, model="llama3.2")
+        assert result.model == "llama3.2"
+
     def test_simple_message(self):
         response = _response("Hello world", prompt_eval_count=1, eval_count=2)
         result = _from_native_response(response, model="llama3.2")
@@ -295,11 +332,11 @@ class TestOllamaLLMConstruction:
         provider = OllamaLLM(OllamaCredentials())
         assert hasattr(provider, "_credentials")
 
-    def test_default_config(self):
-        provider = OllamaLLM()
-        cfg = provider._default_config()
+    def test_the_bound_model_and_options_resolve_into_the_provider_config(self):
+        provider = OllamaLLM(model="llama3.2", options={"seed": 4})
+        cfg = provider._resolve(None)
         assert isinstance(cfg, OllamaGenerationConfig)
-        assert cfg.model == "llama3.2"
+        assert (cfg.model, cfg.seed) == ("llama3.2", 4)
 
     def test_tool_to_schema(self):
         class _Input(BaseModel):
@@ -324,10 +361,10 @@ class TestOllamaLLMConstruction:
         client = provider._async_client(cfg)
         assert client is not None
 
-    def test_client_kwargs_default_no_timeout(self):
+    def test_client_kwargs_default_timeout(self):
         provider = OllamaLLM()
         kwargs = provider._client_kwargs(OllamaGenerationConfig())
-        assert "timeout" not in kwargs
+        assert kwargs["timeout"] == 120.0
 
     def test_client_kwargs_default_host_falls_back_to_localhost(self):
         provider = OllamaLLM()
@@ -355,17 +392,38 @@ class TestOllamaLLMConstruction:
         cfg = OllamaGenerationConfig(max_retries=5)
         assert provider._max_retries(cfg) == 5
 
-    def test_client_wires_max_retries_into_async_transport(self):
+    def test_generate_client_makes_no_transport_retries(self):
         provider = OllamaLLM()
         client = provider._async_client(OllamaGenerationConfig(max_retries=2))
-        transport = client._client._transport
-        assert transport._pool._retries == 2
+        assert client._client._transport._pool._retries == 0
 
-    def test_sync_client_wires_max_retries_into_transport(self):
+    def test_sync_generate_client_makes_no_transport_retries(self):
         provider = OllamaLLM()
         client = provider._sync_client(OllamaGenerationConfig(max_retries=4))
-        transport = client._client._transport
-        assert transport._pool._retries == 4
+        assert client._client._transport._pool._retries == 0
+
+    def test_stream_client_wires_max_retries_into_transport(self):
+        provider = OllamaLLM()
+        client = provider._stream_client(OllamaGenerationConfig(max_retries=2))
+        assert client._client._transport._pool._retries == 2
+
+    @pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
+    def test_a_client_error_is_not_transient(self, status):
+        provider = OllamaLLM()
+        assert provider._is_transient(ResponseError("bad", status)) is False
+
+    @pytest.mark.parametrize("status", [408, 409, 429, 500, 503])
+    def test_a_temporary_status_is_transient(self, status):
+        provider = OllamaLLM()
+        assert provider._is_transient(ResponseError("busy", status)) is True
+
+    def test_a_timeout_or_connection_error_is_transient(self):
+        provider = OllamaLLM()
+
+        assert provider._is_transient(httpx.ReadTimeout("slow"))
+        assert provider._is_transient(httpx.ConnectError("down"))
+        assert provider._is_transient(ConnectionError("down"))
+        assert provider._is_transient(ValueError("other")) is False
 
 
 class TestOllamaLLMGenerate:
@@ -494,13 +552,49 @@ class TestOllamaLLMGenerate:
 
         provider = OllamaLLM()
         prompt = Prompt(messages=[UserMessage(content="Hi")])
-        with pytest.raises(ProviderError, match="LLM generation failed"):
+        with pytest.raises(ProviderError) as caught:
             await provider.agenerate(
                 prompt, config=OllamaGenerationConfig(model="llama3.2")
             )
+        assert caught.value.code == "provider_unavailable"
 
 
 class TestOllamaLLMStream:
+    async def _stream_models(self, mocker, served: list[str | None]):
+        mock_client_cls = mocker.patch(
+            "agent_platform.integrations.llm.ollama.provider.AsyncClient"
+        )
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        chunks = [
+            SimpleNamespace(
+                model=m,
+                message=SimpleNamespace(content="x", tool_calls=None),
+                done=False,
+            )
+            for m in served
+        ]
+
+        async def _gen():
+            for chunk in chunks:
+                yield chunk
+
+        mock_client.chat = AsyncMock(return_value=_gen())
+        provider = OllamaLLM()
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+        config = OllamaGenerationConfig(model="llama3.2")
+        return [c.model async for c in provider.stream(prompt, config=config)]
+
+    async def test_the_final_chunk_alone_carries_the_first_served_model(self, mocker):
+        models = await self._stream_models(mocker, [None, "llama3.2:3b", "later"])
+
+        assert models == [None, None, None, "llama3.2:3b"]
+
+    async def test_the_final_chunk_falls_back_to_the_requested_model(self, mocker):
+        models = await self._stream_models(mocker, [None, ""])
+
+        assert models == [None, None, "llama3.2"]
+
     async def test_stream_yields_text_and_usage(self, mocker):
         mock_client_cls = mocker.patch(
             "agent_platform.integrations.llm.ollama.provider.AsyncClient"
@@ -510,14 +604,20 @@ class TestOllamaLLMStream:
 
         chunks = [
             SimpleNamespace(
-                message=SimpleNamespace(content="Hello", tool_calls=None), done=False
+                model=None,
+                message=SimpleNamespace(content="Hello", tool_calls=None),
+                done=False,
             ),
             SimpleNamespace(
-                message=SimpleNamespace(content=" World", tool_calls=None), done=False
+                model=None,
+                message=SimpleNamespace(content=" World", tool_calls=None),
+                done=False,
             ),
             SimpleNamespace(
+                model=None,
                 message=None,
                 done=True,
+                done_reason="length",
                 prompt_eval_count=5,
                 eval_count=10,
             ),
@@ -534,13 +634,11 @@ class TestOllamaLLMStream:
         config = OllamaGenerationConfig(model="llama3.2")
         results = [c async for c in provider.stream(prompt, config=config)]
 
-        assert results[0].delta == "Hello"
-        assert results[1].delta == " World"
-        assert results[2].delta == ""
-        assert results[2].usage.input_tokens == 5
-        assert results[2].usage.output_tokens == 10
-        assert results[3].delta == ""
-        assert results[3].finish_reason == FinishReason.STOP
+        assert [c.delta for c in results] == ["Hello", " World", ""]
+        assert [c.usage for c in results if c.usage is not None] == [
+            TokenUsage(input_tokens=5, output_tokens=10)
+        ]
+        assert results[-1].finish_reason == FinishReason.LENGTH
 
     async def test_stream_with_no_chunks(self, mocker):
         mock_client_cls = mocker.patch(
@@ -562,7 +660,8 @@ class TestOllamaLLMStream:
 
         assert len(results) == 1
         assert results[0].delta == ""
-        assert results[0].finish_reason == FinishReason.STOP
+        assert results[0].usage == TokenUsage()
+        assert results[0].finish_reason == FinishReason.UNKNOWN
 
     async def test_stream_with_tools_yields_tool_call_deltas(self, mocker):
         class _Input(BaseModel):
@@ -584,6 +683,7 @@ class TestOllamaLLMStream:
 
         chunks = [
             SimpleNamespace(
+                model=None,
                 message=SimpleNamespace(
                     content=None,
                     tool_calls=[_tool_call("search", {"query": "hi"})],
@@ -591,8 +691,18 @@ class TestOllamaLLMStream:
                 done=False,
             ),
             SimpleNamespace(
+                model=None,
+                message=SimpleNamespace(
+                    content=None,
+                    tool_calls=[_tool_call("lookup", {"query": "ho"})],
+                ),
+                done=False,
+            ),
+            SimpleNamespace(
+                model=None,
                 message=None,
                 done=True,
+                done_reason="stop",
                 prompt_eval_count=1,
                 eval_count=1,
             ),
@@ -618,3 +728,216 @@ class TestOllamaLLMStream:
         deltas = [d for c in results for d in c.tool_call_deltas]
         assert deltas[0].name == "search"
         assert deltas[0].arguments_delta == '{"query": "hi"}'
+        # Each call arrives in its own chunk; indices must not restart at 0.
+        assert [(d.index, d.name) for d in deltas] == [(0, "search"), (1, "lookup")]
+
+
+_DIGEST = "a80c4f17acd55265feec403c7aef86be0c25983ab279d83f3bcd3abbcb5b8b72"
+_OTHER_DIGEST = "0a8c266910232fd3291e71e5ba1e058cc5af9d411192cf88b6d30e92b6e73163"
+
+
+def _tags(*entries: tuple[str, str]) -> SimpleNamespace:
+    return SimpleNamespace(
+        models=[SimpleNamespace(model=name, digest=digest) for name, digest in entries]
+    )
+
+
+class TestExpectedDigest:
+    @pytest.fixture
+    def async_client(self, mocker):
+        client = MagicMock()
+        client.chat = AsyncMock(return_value=_response("ok"))
+        client.list = AsyncMock(return_value=_tags(("llama3.2:latest", _DIGEST)))
+        mocker.patch(
+            "agent_platform.integrations.llm.ollama.provider.AsyncClient",
+            return_value=client,
+        )
+        return client
+
+    @staticmethod
+    def _config(model: str = "llama3.2", digest: str | None = _DIGEST):
+        return OllamaGenerationConfig(model=model, expected_digest=digest)
+
+    async def test_a_weights_swap_after_a_verified_call_fails_the_next_call(
+        self, async_client
+    ):
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+        provider = OllamaLLM()
+        await provider.agenerate(prompt, config=self._config())
+        async_client.list.return_value = _tags(("llama3.2:latest", _OTHER_DIGEST))
+
+        with pytest.raises(LLMServedModelMismatchError, match="digest"):
+            await provider.agenerate(prompt, config=self._config())
+
+        async_client.chat.assert_awaited_once()
+
+    async def test_a_mismatched_digest_fails_closed_before_any_call(self, async_client):
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+
+        with pytest.raises(LLMServedModelMismatchError, match="digest") as caught:
+            await OllamaLLM().agenerate(
+                prompt, config=self._config(digest=_OTHER_DIGEST)
+            )
+
+        assert caught.value.code == "llm_model_digest_mismatch"
+        async_client.chat.assert_not_called()
+        async_client.list.assert_awaited_once()
+
+    async def test_a_digest_mismatch_is_not_retried(self, async_client, no_retry_sleep):
+        async_client.list.return_value = _tags(("llama3.2:latest", _OTHER_DIGEST))
+        config = self._config().model_copy(update={"max_retries": 3})
+
+        with pytest.raises(LLMServedModelMismatchError) as caught:
+            await OllamaLLM().agenerate(
+                Prompt(messages=[UserMessage(content="Hi")]), config=config
+            )
+
+        assert caught.value.retryable is False
+        async_client.list.assert_awaited_once()
+        async_client.chat.assert_not_called()
+
+    def test_sync_digest_mismatch_is_not_retried(self, mocker, no_retry_sleep):
+        client = MagicMock()
+        client.list.return_value = _tags(("llama3.2:latest", _OTHER_DIGEST))
+        mocker.patch(
+            "agent_platform.integrations.llm.ollama.provider.Client",
+            return_value=client,
+        )
+        config = self._config().model_copy(update={"max_retries": 3})
+
+        with pytest.raises(LLMServedModelMismatchError):
+            OllamaLLM().generate(
+                Prompt(messages=[UserMessage(content="Hi")]), config=config
+            )
+
+        client.list.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("listing", "code", "error"),
+        [
+            (
+                _tags(("llama3.2:latest", _OTHER_DIGEST)),
+                "llm_model_digest_mismatch",
+                LLMServedModelMismatchError,
+            ),
+            (_tags(), "llm_model_not_found", ConfigError),
+        ],
+    )
+    async def test_the_error_never_echoes_a_credentialed_base_url(
+        self, async_client, listing, code, error
+    ):
+        async_client.list.return_value = listing
+        provider = OllamaLLM(
+            client_options=ClientOptions(base_url="http://user:s3cret@ollama:11434")
+        )
+
+        with pytest.raises(error) as caught:
+            await provider.agenerate(
+                Prompt(messages=[UserMessage(content="Hi")]), config=self._config()
+            )
+
+        assert caught.value.code == code
+        assert "s3cret" not in str(caught.value)
+        assert "ollama:11434" not in str(caught.value)
+
+    async def test_a_model_missing_from_the_server_fails_closed(self, async_client):
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+
+        with pytest.raises(ConfigError, match="not found"):
+            await OllamaLLM().agenerate(prompt, config=self._config(model="mistral"))
+
+        async_client.chat.assert_not_called()
+
+    async def test_an_explicit_tag_must_match_the_listed_tag(self, async_client):
+        async_client.list.return_value = _tags(
+            ("llama3.2:latest", _OTHER_DIGEST), ("llama3.2:3b", _DIGEST)
+        )
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+
+        await OllamaLLM().agenerate(prompt, config=self._config(model="llama3.2:3b"))
+
+        async_client.chat.assert_awaited_once()
+
+    async def test_a_registry_port_is_not_mistaken_for_a_tag(self, async_client):
+        async_client.list.return_value = _tags(
+            ("localhost:5000/llama3.2:latest", _DIGEST)
+        )
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+
+        await OllamaLLM().agenerate(
+            prompt, config=self._config(model="localhost:5000/llama3.2")
+        )
+
+        async_client.chat.assert_awaited_once()
+
+    async def test_without_an_expected_digest_the_server_is_not_listed(
+        self, async_client
+    ):
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+
+        await OllamaLLM().agenerate(prompt, config=self._config(digest=None))
+
+        async_client.list.assert_not_called()
+
+    async def test_a_digest_bound_as_an_option_is_checked(self, async_client):
+        provider = OllamaLLM(
+            model="llama3.2", options={"expected_digest": _OTHER_DIGEST}
+        )
+
+        with pytest.raises(LLMServedModelMismatchError):
+            await provider.agenerate(Prompt(messages=[UserMessage(content="Hi")]))
+
+    def test_sync_generate_runs_when_the_digest_matches(self, mocker):
+        client = MagicMock()
+        client.list.return_value = _tags(("llama3.2:latest", _DIGEST))
+        client.chat.return_value = _response("ok")
+        mocker.patch(
+            "agent_platform.integrations.llm.ollama.provider.Client",
+            return_value=client,
+        )
+
+        result = OllamaLLM().generate(
+            Prompt(messages=[UserMessage(content="Hi")]), config=self._config()
+        )
+
+        assert result.message.content == "ok"
+        client.list.assert_called_once()
+
+    def test_sync_generate_checks_the_digest(self, mocker):
+        client = MagicMock()
+        client.list.return_value = _tags(("llama3.2:latest", _OTHER_DIGEST))
+        mocker.patch(
+            "agent_platform.integrations.llm.ollama.provider.Client",
+            return_value=client,
+        )
+
+        with pytest.raises(LLMServedModelMismatchError) as caught:
+            OllamaLLM().generate(
+                Prompt(messages=[UserMessage(content="Hi")]), config=self._config()
+            )
+
+        assert caught.value.code == "llm_model_digest_mismatch"
+        client.chat.assert_not_called()
+
+    async def test_stream_checks_the_digest(self, async_client):
+        async_client.list.return_value = _tags(("llama3.2:latest", _OTHER_DIGEST))
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+
+        with pytest.raises(LLMServedModelMismatchError) as caught:
+            async for _ in OllamaLLM().stream(prompt, config=self._config()):
+                pass
+
+        assert caught.value.code == "llm_model_digest_mismatch"
+        async_client.chat.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "digest", ["a80c4f17acd5", f"sha256:{_DIGEST}", _DIGEST.upper()]
+    )
+    def test_the_config_rejects_a_digest_that_is_not_64_lowercase_hex(self, digest):
+        with pytest.raises(PydanticValidationError):
+            OllamaGenerationConfig(model="llama3.2", expected_digest=digest)
+
+    def test_the_digest_is_not_sent_to_the_server(self):
+        params = _to_native_params(self._config())
+
+        assert "expected_digest" not in str(params)

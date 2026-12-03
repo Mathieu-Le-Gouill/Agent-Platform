@@ -1,309 +1,32 @@
+import copy
 import json
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
+import openai
 import pytest
 from pydantic import BaseModel, SecretStr
 
 from agent_platform.agents.tools.base import Tool
+from agent_platform.agents.tools.generate_image.tool import GenerateImageInput
+from agent_platform.core.credentials import ClientOptions
 from agent_platform.core.errors import MissingCredentialError, ProviderError
 from agent_platform.core.interfaces.llm.batch import BatchRequest, BatchStatus
-from agent_platform.core.interfaces.llm.response import ResponseFormat
-from agent_platform.core.schemas.document import ImageDocument
-from agent_platform.core.schemas.enums import FinishReason, ImageFormat
-from agent_platform.core.schemas.message import (
-    AssistantMessage,
-    AudioBlock,
-    ImageBlock,
-    Prompt,
-    SystemMessage,
-    TextBlock,
-    ToolCall,
-    ToolMessage,
-    ToolResult,
-    UserMessage,
-)
+from agent_platform.core.schemas import model_schema
+from agent_platform.core.schemas.enums import FinishReason
+from agent_platform.core.schemas.message import Prompt, UserMessage
+from agent_platform.core.schemas.token import TokenUsage
+from agent_platform.core.usage import usage_budget
 from agent_platform.integrations.credentials import OpenAICredentials
 from agent_platform.integrations.llm.openai.config import OpenAIGenerationConfig
-from agent_platform.integrations.llm.openai.mappers import (
-    block_to_native as _block_to_native,
-)
-from agent_platform.integrations.llm.openai.mappers import (
-    from_native_response as _from_native_response,
-)
-from agent_platform.integrations.llm.openai.mappers import (
-    to_native_messages as _to_native_messages,
-)
-from agent_platform.integrations.llm.openai.mappers import (
-    to_native_params as _to_native_params,
-)
 from agent_platform.integrations.llm.openai.provider import OpenAILLM
+from tests.helpers import make_chat_completion, make_chat_completion_chunk
 
 
 def _creds(key: str = "sk-test") -> OpenAICredentials:
     return OpenAICredentials(api_key=SecretStr(key))
-
-
-def _tool_call(id: str, name: str, arguments: str) -> SimpleNamespace:
-    return SimpleNamespace(
-        id=id, function=SimpleNamespace(name=name, arguments=arguments)
-    )
-
-
-def _response(
-    content: str | None,
-    tool_calls: list[SimpleNamespace] | None = None,
-    prompt_tokens: int = 0,
-    completion_tokens: int = 0,
-    finish_reason: str | None = "stop",
-    id: str = "resp-1",
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        id=id,
-        choices=[
-            SimpleNamespace(
-                message=SimpleNamespace(content=content, tool_calls=tool_calls),
-                finish_reason=finish_reason,
-            )
-        ],
-        usage=SimpleNamespace(
-            prompt_tokens=prompt_tokens, completion_tokens=completion_tokens
-        ),
-    )
-
-
-class TestBlockToNative:
-    def test_text_block(self):
-        assert _block_to_native(TextBlock(text="hello")) == {
-            "type": "text",
-            "text": "hello",
-        }
-
-    def test_image_block_url(self):
-        result = _block_to_native(ImageBlock(image="https://example.com/a.png"))
-        assert result == {
-            "type": "image_url",
-            "image_url": {"url": "https://example.com/a.png"},
-        }
-
-    def test_image_block_document_base64(self):
-        doc = ImageDocument(content=b"\x89PNG", format=ImageFormat.PNG)
-        result = _block_to_native(ImageBlock(image=doc))
-        assert result["type"] == "image_url"
-        assert result["image_url"]["url"].startswith("data:image/png;base64,")
-
-    def test_audio_block(self):
-        from agent_platform.core.schemas.document import AudioDocument
-        from agent_platform.core.schemas.enums import AudioFormat
-
-        doc = AudioDocument(content=b"RIFF....", format=AudioFormat.WAV)
-        result = _block_to_native(AudioBlock(audio=doc))
-        assert result["type"] == "input_audio"
-        assert result["input_audio"]["format"] == "wav"
-        assert result["input_audio"]["data"]
-
-
-class TestToNative:
-    def test_system_message(self):
-        prompt = Prompt(messages=[SystemMessage(content="Be helpful.")])
-        result = _to_native_messages(prompt)
-        assert result == [{"role": "system", "content": "Be helpful."}]
-
-    def test_user_message(self):
-        prompt = Prompt(messages=[UserMessage(content="Hello")])
-        result = _to_native_messages(prompt)
-        assert result == [{"role": "user", "content": "Hello"}]
-
-    def test_assistant_message_without_tool_calls(self):
-        prompt = Prompt(messages=[AssistantMessage(content="Hi there!")])
-        result = _to_native_messages(prompt)
-        assert result == [{"role": "assistant", "content": "Hi there!"}]
-
-    def test_assistant_message_with_tool_calls(self):
-        prompt = Prompt().add_assistant(
-            "",
-            tool_calls=[
-                ToolCall(id="call_1", name="get_weather", arguments={"loc": "Paris"})
-            ],
-        )
-        result = _to_native_messages(prompt)
-        assert result[0]["tool_calls"] == [
-            {
-                "id": "call_1",
-                "type": "function",
-                "function": {"name": "get_weather", "arguments": '{"loc": "Paris"}'},
-            }
-        ]
-
-    def test_tool_message(self):
-        prompt = Prompt(
-            messages=[
-                ToolMessage(
-                    result=ToolResult(
-                        tool_call_id="call_123",
-                        name="get_weather",
-                        content='{"temp": 72}',
-                    )
-                )
-            ]
-        )
-        result = _to_native_messages(prompt)
-        assert result == [
-            {
-                "role": "tool",
-                "content": '{"temp": 72}',
-                "tool_call_id": "call_123",
-            }
-        ]
-
-    def test_multimodal_user_message(self):
-        prompt = Prompt().add_user_content(
-            [TextBlock(text="what is this?"), ImageBlock(image="https://x/y.png")]
-        )
-        result = _to_native_messages(prompt)
-        assert result[0]["content"] == [
-            {"type": "text", "text": "what is this?"},
-            {"type": "image_url", "image_url": {"url": "https://x/y.png"}},
-        ]
-
-    def test_empty_prompt(self):
-        assert _to_native_messages(Prompt(messages=[])) == []
-
-
-class TestToNativeParams:
-    def test_default_config_omits_unset_temperature(self):
-        cfg = OpenAIGenerationConfig()
-        result = _to_native_params(cfg)
-        assert result == {}
-
-    def test_with_fields(self):
-        cfg = OpenAIGenerationConfig(
-            temperature=0.2,
-            max_tokens=100,
-            top_p=0.8,
-            stop_sequences=["stop"],
-            seed=42,
-            frequency_penalty=0.3,
-            presence_penalty=0.4,
-        )
-        result = _to_native_params(cfg)
-        assert result["temperature"] == 0.2
-        assert result["max_tokens"] == 100
-        assert result["top_p"] == 0.8
-        assert result["stop"] == ["stop"]
-        assert result["seed"] == 42
-        assert result["frequency_penalty"] == 0.3
-        assert result["presence_penalty"] == 0.4
-
-    def test_explicit_temperature_matching_provider_default_is_sent(self):
-        cfg = OpenAIGenerationConfig(temperature=0.7)
-        result = _to_native_params(cfg)
-        assert result["temperature"] == 0.7
-
-    def test_temperature_non_default_non_reasoning_model_is_sent(self):
-        cfg = OpenAIGenerationConfig(model="gpt-4.1", temperature=0.2)
-        result = _to_native_params(cfg)
-        assert result["temperature"] == 0.2
-
-    @pytest.mark.parametrize(
-        "model", ["o1", "o1-mini", "o3", "o3-mini", "o4-mini", "gpt-5", "gpt-5-mini"]
-    )
-    def test_temperature_dropped_for_reasoning_models(self, model):
-        cfg = OpenAIGenerationConfig(model=model, temperature=0.2)
-        result = _to_native_params(cfg)
-        assert "temperature" not in result
-
-    def test_temperature_kept_for_gpt5_chat(self):
-        cfg = OpenAIGenerationConfig(model="gpt-5-chat", temperature=0.2)
-        result = _to_native_params(cfg)
-        assert result["temperature"] == 0.2
-
-    def test_reasoning_effort(self):
-        cfg = OpenAIGenerationConfig(model="o3", reasoning_effort="high")
-        result = _to_native_params(cfg)
-        assert result["reasoning_effort"] == "high"
-
-    def test_reasoning_effort_dropped_for_non_reasoning_model(self):
-        cfg = OpenAIGenerationConfig(model="gpt-4.1", reasoning_effort="high")
-        result = _to_native_params(cfg)
-        assert "reasoning_effort" not in result
-
-    def test_parallel_tool_calls_false(self):
-        cfg = OpenAIGenerationConfig(parallel_tool_calls=False)
-        result = _to_native_params(cfg)
-        assert result["parallel_tool_calls"] is False
-
-    def test_parallel_tool_calls_default_omitted(self):
-        cfg = OpenAIGenerationConfig()
-        result = _to_native_params(cfg)
-        assert "parallel_tool_calls" not in result
-
-    def test_response_format_json(self):
-        cfg = OpenAIGenerationConfig(response_format=ResponseFormat.JSON)
-        result = _to_native_params(cfg)
-        assert result["response_format"] == {"type": "json_object"}
-
-    def test_response_format_json_schema(self):
-        schema = {"type": "object", "properties": {"name": {"type": "string"}}}
-        cfg = OpenAIGenerationConfig(
-            response_format=ResponseFormat.JSON_SCHEMA, json_schema=schema
-        )
-        result = _to_native_params(cfg)
-        assert result["response_format"] == {
-            "type": "json_schema",
-            "json_schema": {"name": "response", "schema": schema, "strict": True},
-        }
-
-    def test_response_format_json_schema_strict_false(self):
-        schema = {"type": "object"}
-        cfg = OpenAIGenerationConfig(
-            response_format=ResponseFormat.JSON_SCHEMA,
-            json_schema=schema,
-            strict=False,
-        )
-        result = _to_native_params(cfg)
-        assert result["response_format"]["json_schema"]["strict"] is False
-
-    def test_json_schema_missing_raises(self):
-        cfg = OpenAIGenerationConfig(
-            response_format=ResponseFormat.JSON_SCHEMA, json_schema=None
-        )
-        with pytest.raises(ValueError, match="json_schema is required"):
-            _to_native_params(cfg)
-
-    def test_extra_params_applied(self):
-        cfg = OpenAIGenerationConfig(extra_params={"user": "u1"})
-        result = _to_native_params(cfg)
-        assert result["user"] == "u1"
-
-
-class TestFromNative:
-    def test_simple_message(self):
-        response = _response("Hello world", prompt_tokens=1, completion_tokens=2)
-        result = _from_native_response(response, model="gpt-4.1")
-        assert result.message.content == "Hello world"
-        assert result.message.tool_calls == []
-        assert result.model == "gpt-4.1"
-        assert result.finish_reason == FinishReason.STOP
-        assert result.usage.input_tokens == 1
-        assert result.usage.output_tokens == 2
-
-    def test_with_tool_calls(self):
-        response = _response(
-            None,
-            tool_calls=[_tool_call("call_abc", "get_weather", '{"location": "Paris"}')],
-        )
-        result = _from_native_response(response, model="gpt-4.1")
-        assert result.message.content == ""
-        tc = result.message.tool_calls[0]
-        assert tc.id == "call_abc"
-        assert tc.name == "get_weather"
-        assert tc.arguments == {"location": "Paris"}
-
-    def test_no_tool_calls(self):
-        response = _response("Hi")
-        result = _from_native_response(response, model="gpt-4.1")
-        assert result.message.tool_calls == []
 
 
 class TestOpenAILLMConstruction:
@@ -311,11 +34,11 @@ class TestOpenAILLMConstruction:
         provider = OpenAILLM(_creds("sk-123"))
         assert provider._credentials.api_key.get_secret_value() == "sk-123"
 
-    def test_default_config(self):
-        provider = OpenAILLM()
-        cfg = provider._default_config()
+    def test_the_bound_model_and_options_resolve_into_the_provider_config(self):
+        provider = OpenAILLM(model="gpt-4.1", options={"temperature": 0.3})
+        cfg = provider._resolve(None)
         assert isinstance(cfg, OpenAIGenerationConfig)
-        assert cfg.model == "gpt-4.1"
+        assert (cfg.model, cfg.temperature) == ("gpt-4.1", 0.3)
 
     def test_tool_to_schema(self):
         class _Input(BaseModel):
@@ -335,6 +58,79 @@ class TestOpenAILLMConstruction:
         assert schema["function"]["name"] == "test_tool"
         assert "parameters" in schema["function"]
 
+    @staticmethod
+    def _tool_with(input_schema):
+        class _T(Tool):
+            name = "t"
+            description = "d"
+
+            async def run(self, **kwargs):
+                return "ok"
+
+        _T.input_schema = input_schema
+        return _T()
+
+    def test_tool_with_defaulted_fields_is_not_strict(self):
+        function = OpenAILLM(_creds())._tool_to_schema(
+            self._tool_with(GenerateImageInput)
+        )["function"]
+
+        assert function["strict"] is False
+        assert function["parameters"] == model_schema(GenerateImageInput)
+
+    def test_tool_with_all_required_fields_is_strict_on_every_object(self):
+        class _Inner(BaseModel):
+            city: str
+
+        class _Outer(BaseModel):
+            query: str
+            inner: _Inner
+
+        original = copy.deepcopy(model_schema(_Outer))
+
+        function = OpenAILLM(_creds())._tool_to_schema(self._tool_with(_Outer))[
+            "function"
+        ]
+
+        params = function["parameters"]
+        assert function["strict"] is True
+        assert params["additionalProperties"] is False
+        assert params["$defs"]["_Inner"]["additionalProperties"] is False
+        assert model_schema(_Outer) == original
+
+    def test_parameterless_tool_is_strict_with_empty_required(self):
+        function = OpenAILLM(_creds())._tool_to_schema(self._tool_with(BaseModel))[
+            "function"
+        ]
+
+        assert function["strict"] is True
+        assert function["parameters"] == {
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        }
+
+    def test_tool_with_required_dict_field_is_not_strict(self):
+        class _WithDict(BaseModel):
+            options: dict[str, str]
+
+        function = OpenAILLM(_creds())._tool_to_schema(self._tool_with(_WithDict))[
+            "function"
+        ]
+
+        assert function["strict"] is False
+
+    def test_tool_with_required_any_field_is_not_strict(self):
+        class _WithAny(BaseModel):
+            payload: Any
+
+        function = OpenAILLM(_creds())._tool_to_schema(self._tool_with(_WithAny))[
+            "function"
+        ]
+
+        assert function["strict"] is False
+
     def test_missing_credential_error(self):
         provider = OpenAILLM()
         provider._credentials = OpenAICredentials()
@@ -346,14 +142,64 @@ class TestOpenAILLMConstruction:
         provider = OpenAILLM(_creds())
         cfg = OpenAIGenerationConfig(max_retries=None)
         kwargs = provider._client_kwargs(cfg)
-        assert kwargs["max_retries"] == 3
-        assert "timeout" not in kwargs
+        assert kwargs["max_retries"] == 0
+        assert kwargs["timeout"] == 120.0
 
     def test_client_kwargs_explicit_timeout(self):
         provider = OpenAILLM(_creds())
         cfg = OpenAIGenerationConfig(timeout=15.0)
         kwargs = provider._client_kwargs(cfg)
         assert kwargs["timeout"] == 15.0
+
+    def test_generate_clients_make_no_sdk_retries(self, mocker):
+        async_client = mocker.patch(
+            "agent_platform.integrations.llm.openai.provider.AsyncOpenAI"
+        )
+        sync_client = mocker.patch(
+            "agent_platform.integrations.llm.openai.provider.OpenAI"
+        )
+        provider = OpenAILLM(_creds(), ClientOptions(max_retries=5))
+        cfg = OpenAIGenerationConfig()
+
+        provider._async_client(cfg)
+        provider._sync_client(cfg)
+
+        assert async_client.call_args.kwargs["max_retries"] == 0
+        assert sync_client.call_args.kwargs["max_retries"] == 0
+
+    def test_stream_client_keeps_the_configured_sdk_retries(self, mocker):
+        async_client = mocker.patch(
+            "agent_platform.integrations.llm.openai.provider.AsyncOpenAI"
+        )
+        provider = OpenAILLM(_creds(), ClientOptions(max_retries=5))
+
+        provider._stream_client(OpenAIGenerationConfig())
+        assert async_client.call_args.kwargs["max_retries"] == 5
+
+        provider._stream_client(OpenAIGenerationConfig(max_retries=2))
+        assert async_client.call_args.kwargs["max_retries"] == 2
+        assert async_client.call_args.kwargs["timeout"] == 120.0
+
+    @staticmethod
+    def _status_error(status: int) -> openai.APIStatusError:
+        response = httpx.Response(status, request=httpx.Request("POST", "http://x"))
+        return openai.APIStatusError("boom", response=response, body=None)
+
+    @pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
+    def test_a_client_error_is_not_transient(self, status):
+        assert OpenAILLM(_creds())._is_transient(self._status_error(status)) is False
+
+    @pytest.mark.parametrize("status", [408, 409, 429, 500, 503])
+    def test_a_temporary_status_is_transient(self, status):
+        assert OpenAILLM(_creds())._is_transient(self._status_error(status)) is True
+
+    def test_a_timeout_or_connection_error_is_transient(self):
+        request = httpx.Request("POST", "http://x")
+        provider = OpenAILLM(_creds())
+
+        assert provider._is_transient(openai.APITimeoutError(request=request))
+        assert provider._is_transient(openai.APIConnectionError(request=request))
+        assert provider._is_transient(ValueError("other")) is False
 
 
 class TestOpenAILLMGenerate:
@@ -363,7 +209,9 @@ class TestOpenAILLMGenerate:
         )
         mock_client = MagicMock()
         mock_openai.return_value = mock_client
-        mock_client.chat.completions.create.return_value = _response("Sync hello")
+        mock_client.chat.completions.create.return_value = make_chat_completion(
+            "Sync hello"
+        )
 
         provider = OpenAILLM(_creds())
         prompt = Prompt(messages=[UserMessage(content="Hi")])
@@ -391,7 +239,7 @@ class TestOpenAILLMGenerate:
         )
         mock_client = MagicMock()
         mock_openai.return_value = mock_client
-        mock_client.chat.completions.create.return_value = _response("ok")
+        mock_client.chat.completions.create.return_value = make_chat_completion("ok")
 
         provider = OpenAILLM(_creds())
         prompt = Prompt(messages=[UserMessage(content="Hi")])
@@ -408,7 +256,7 @@ class TestOpenAILLMGenerate:
         mock_client = MagicMock()
         mock_openai.return_value = mock_client
         mock_client.chat.completions.create = AsyncMock(
-            return_value=_response("Async hello")
+            return_value=make_chat_completion("Async hello")
         )
 
         provider = OpenAILLM(_creds())
@@ -435,7 +283,9 @@ class TestOpenAILLMGenerate:
         )
         mock_client = MagicMock()
         mock_openai.return_value = mock_client
-        mock_client.chat.completions.create = AsyncMock(return_value=_response("ok"))
+        mock_client.chat.completions.create = AsyncMock(
+            return_value=make_chat_completion("ok")
+        )
 
         provider = OpenAILLM(_creds())
         prompt = Prompt(messages=[UserMessage(content="Hi")])
@@ -459,7 +309,7 @@ class TestOpenAILLMGenerate:
             calls["n"] += 1
             if calls["n"] < 2:
                 raise ConnectionError("transient")
-            return _response("ok")
+            return make_chat_completion("ok")
 
         mock_client.chat.completions.create = flaky
 
@@ -485,13 +335,42 @@ class TestOpenAILLMGenerate:
 
         provider = OpenAILLM(_creds())
         prompt = Prompt(messages=[UserMessage(content="Hi")])
-        with pytest.raises(ProviderError, match="LLM generation failed"):
+        with pytest.raises(ProviderError) as caught:
             await provider.agenerate(
                 prompt, config=OpenAIGenerationConfig(model="gpt-4.1")
             )
+        assert caught.value.code == "provider_unavailable"
 
 
 class TestOpenAILLMStream:
+    async def _stream_models(self, mocker, served: list[str | None]):
+        mock_openai = mocker.patch(
+            "agent_platform.integrations.llm.openai.provider.AsyncOpenAI"
+        )
+        mock_client = MagicMock()
+        mock_openai.return_value = mock_client
+        chunks = [make_chat_completion_chunk(content="x", model=m) for m in served]
+
+        async def _gen():
+            for chunk in chunks:
+                yield chunk
+
+        mock_client.chat.completions.create = AsyncMock(return_value=_gen())
+        provider = OpenAILLM(_creds())
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+        config = OpenAIGenerationConfig(model="gpt-4.1")
+        return [c.model async for c in provider.stream(prompt, config=config)]
+
+    async def test_the_final_chunk_alone_carries_the_first_served_model(self, mocker):
+        models = await self._stream_models(mocker, [None, "gpt-4.1-2025", "later"])
+
+        assert models == [None, None, None, "gpt-4.1-2025"]
+
+    async def test_the_final_chunk_falls_back_to_the_requested_model(self, mocker):
+        models = await self._stream_models(mocker, [None, ""])
+
+        assert models == [None, None, "gpt-4.1"]
+
     async def test_stream_yields_text_and_usage(self, mocker):
         mock_openai = mocker.patch(
             "agent_platform.integrations.llm.openai.provider.AsyncOpenAI"
@@ -500,23 +379,10 @@ class TestOpenAILLMStream:
         mock_openai.return_value = mock_client
 
         chunks = [
+            make_chat_completion_chunk(content="Hello"),
+            make_chat_completion_chunk(content=" World", finish_reason="length"),
             SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        delta=SimpleNamespace(content="Hello", tool_calls=None)
-                    )
-                ],
-                usage=None,
-            ),
-            SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        delta=SimpleNamespace(content=" World", tool_calls=None)
-                    )
-                ],
-                usage=None,
-            ),
-            SimpleNamespace(
+                model=None,
                 choices=[],
                 usage=SimpleNamespace(prompt_tokens=5, completion_tokens=10),
             ),
@@ -533,13 +399,10 @@ class TestOpenAILLMStream:
         config = OpenAIGenerationConfig(model="gpt-4.1")
         results = [c async for c in provider.stream(prompt, config=config)]
 
-        assert results[0].delta == "Hello"
-        assert results[1].delta == " World"
-        assert results[2].delta == ""
-        assert results[2].usage.input_tokens == 5
-        assert results[2].usage.output_tokens == 10
-        assert results[3].delta == ""
-        assert results[3].finish_reason == FinishReason.STOP
+        assert [c.delta for c in results] == ["Hello", " World", ""]
+        assert [c.usage for c in results[:-1]] == [None, None]
+        assert results[-1].usage == TokenUsage(input_tokens=5, output_tokens=10)
+        assert results[-1].finish_reason == FinishReason.LENGTH
 
     async def test_stream_with_no_chunks(self, mocker):
         mock_openai = mocker.patch(
@@ -581,45 +444,29 @@ class TestOpenAILLMStream:
         mock_openai.return_value = mock_client
 
         chunks = [
-            SimpleNamespace(
-                choices=[
+            make_chat_completion_chunk(
+                tool_calls=[
                     SimpleNamespace(
-                        delta=SimpleNamespace(
-                            content=None,
-                            tool_calls=[
-                                SimpleNamespace(
-                                    index=0,
-                                    id="call_1",
-                                    function=SimpleNamespace(
-                                        name="search", arguments=""
-                                    ),
-                                )
-                            ],
-                        )
+                        index=0,
+                        id="call_1",
+                        function=SimpleNamespace(name="search", arguments=""),
+                    )
+                ]
+            ),
+            make_chat_completion_chunk(
+                tool_calls=[
+                    SimpleNamespace(
+                        index=0,
+                        id=None,
+                        function=SimpleNamespace(
+                            name=None, arguments='{"query": "hi"}'
+                        ),
                     )
                 ],
-                usage=None,
+                finish_reason="tool_calls",
             ),
             SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        delta=SimpleNamespace(
-                            content=None,
-                            tool_calls=[
-                                SimpleNamespace(
-                                    index=0,
-                                    id=None,
-                                    function=SimpleNamespace(
-                                        name=None, arguments='{"query": "hi"}'
-                                    ),
-                                )
-                            ],
-                        )
-                    )
-                ],
-                usage=None,
-            ),
-            SimpleNamespace(
+                model=None,
                 choices=[],
                 usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
             ),
@@ -647,7 +494,10 @@ class TestOpenAILLMStream:
         assert deltas[0].id == "call_1"
         assert deltas[0].name == "search"
         assert deltas[1].arguments_delta == '{"query": "hi"}'
-        assert results[0].finish_reason == FinishReason.STOP
+        assert results[-1].finish_reason == FinishReason.TOOL_CALL
+        assert [c.usage for c in results if c.usage is not None] == [
+            TokenUsage(input_tokens=1, output_tokens=1)
+        ]
 
 
 class TestOpenAILLMBatch:
@@ -666,7 +516,7 @@ class TestOpenAILLMBatch:
             )
         )
 
-        provider = OpenAILLM(_creds())
+        provider = OpenAILLM(_creds(), model="gpt-4.1")
         requests = [
             BatchRequest(
                 custom_id="r1", prompt=Prompt(messages=[UserMessage(content="Hi")])
@@ -739,8 +589,11 @@ class TestOpenAILLMBatch:
         )
 
         provider = OpenAILLM(_creds())
-        results = await provider.fetch_batch_results("batch_1")
+        with usage_budget() as budget:
+            results = await provider.fetch_batch_results("batch_1")
 
+        assert budget.usage.requests == 1
+        assert budget.usage.tokens.total_tokens == 2
         assert results[0].custom_id == "r1"
         assert results[0].response is not None
         assert results[0].response.message.content == "hi"

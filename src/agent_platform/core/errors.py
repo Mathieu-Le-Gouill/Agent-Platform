@@ -2,14 +2,12 @@ from __future__ import annotations
 
 import functools
 import logging
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from typing import Any, TypeVar
 
 from pydantic import SecretStr
 
 _CompatibleFunc = TypeVar("_CompatibleFunc", bound=Callable[..., Any])
-_T = TypeVar("_T")
 
 __all__ = [
     # Exception classes
@@ -19,24 +17,35 @@ __all__ = [
     "NotFoundError",
     "ValidationError",
     "MissingCredentialError",
+    "RecoveryExhausted",
+    "RecordFormatError",
+    "UnsupportedFormatVersionError",
     # Utilities
     "require_secret",
     "error_logged",
-    "catch_noraise",
 ]
 
 
 class PlatformError(Exception):
+    """Base of every error the platform raises on purpose.
+
+    `code` is a stable machine-readable name for the failure. `retryable` says
+    whether the same call may succeed later. `retry_after` is the number of
+    seconds the failing service asked callers to wait before the next try.
+    """
+
     def __init__(
         self,
         message: str = "",
         *,
         code: str | None = None,
         retryable: bool = False,
+        retry_after: float | None = None,
         context: dict[str, Any] | None = None,
     ) -> None:
         self.code = code
         self.retryable = retryable
+        self.retry_after = retry_after
         self.context = context or {}
         super().__init__(message)
 
@@ -59,6 +68,24 @@ class ValidationError(PlatformError):
 
 class MissingCredentialError(PlatformError):
     pass
+
+
+class RecordFormatError(ValidationError):
+    """A persisted record that this code cannot read: malformed JSON, a broken
+    envelope, or a payload that does not match the record type."""
+
+
+class UnsupportedFormatVersionError(RecordFormatError):
+    """A persisted record written in a newer format version than this code knows,
+    typically by a newer release of the platform sharing the same store."""
+
+
+class RecoveryExhausted(PlatformError):
+    """Raised when a single corrective retry still produces an invalid result."""
+
+    def __init__(self, message: str = "", *, last_result: Any = None) -> None:
+        super().__init__(message)
+        self.last_result = last_result
 
 
 # --- Utilities ---
@@ -128,23 +155,6 @@ def error_logged(
         return sync_wrapper  # type: ignore[return-value]
 
     return decorate
-
-
-@contextmanager
-def catch_noraise(
-    logger: logging.Logger,
-    fallback: _T | None = None,
-    context_msg: str = "",
-) -> Iterator[None]:
-    """Catch any exception, log as warning, yield the fallback value."""
-    try:
-        yield
-    except Exception:
-        logger.warning(
-            "%s failed — using fallback",
-            context_msg or "Operation",
-            exc_info=True,
-        )
 
 
 def _asyncio_iscoroutinefunction(func: Callable[..., Any]) -> bool:

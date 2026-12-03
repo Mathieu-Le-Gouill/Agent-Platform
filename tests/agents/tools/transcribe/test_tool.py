@@ -90,6 +90,13 @@ class TestTranscribeTool:
         assert call_args.channels == 2
 
     @pytest.mark.asyncio
+    async def test_run_labels_data_as_raw_float32_samples(self, tool, mock_provider):
+        await tool.run(data=b"\x00\x01")
+        chunk = mock_provider.transcribe.call_args[0][0]
+        assert chunk.format == AudioFormat.PCM
+        assert chunk.dtype == DataType.FLOAT32
+
+    @pytest.mark.asyncio
     async def test_run_empty_utterances_raises(self, tool, mock_provider):
         mock_provider.transcribe = AsyncMock(
             return_value=Transcript(id=uuid4(), utterances=[])

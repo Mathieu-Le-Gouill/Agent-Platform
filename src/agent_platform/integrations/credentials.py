@@ -16,13 +16,13 @@ __all__ = [
     "GoogleVisionCredentials",
     "HuggingFaceCredentials",
     "JinaCredentials",
-    "MidjourneyCredentials",
     "MistralCredentials",
     "OllamaCredentials",
     "OpenAICredentials",
     "PicoVoiceCredentials",
     "PineconeCredentials",
     "QdrantCredentials",
+    "TavilyCredentials",
     "VoyageCredentials",
     "WeaviateCredentials",
 ]
@@ -38,8 +38,8 @@ class AWSTextractCredentials(Credentials, frozen=True):
     aws_access_key_id: str | None = Field(
         default_factory=lambda: from_env("AWS_ACCESS_KEY_ID")
     )
-    aws_secret_access_key: str | None = Field(
-        default_factory=lambda: from_env("AWS_SECRET_ACCESS_KEY")
+    aws_secret_access_key: SecretStr | None = Field(
+        default_factory=lambda: secret_from_env("AWS_SECRET_ACCESS_KEY")
     )
 
 
@@ -106,12 +106,6 @@ class JinaCredentials(Credentials, frozen=True):
     )
 
 
-class MidjourneyCredentials(Credentials, frozen=True):
-    api_key: SecretStr | None = Field(
-        default_factory=lambda: secret_from_env("MIDJOURNEY_API_KEY")
-    )
-
-
 class MistralCredentials(Credentials, frozen=True):
     api_key: SecretStr | None = Field(
         default_factory=lambda: secret_from_env("MISTRAL_API_KEY")
@@ -146,6 +140,12 @@ class PineconeCredentials(Credentials, frozen=True):
 class QdrantCredentials(Credentials, frozen=True):
     api_key: SecretStr | None = Field(
         default_factory=lambda: secret_from_env("QDRANT_API_KEY")
+    )
+
+
+class TavilyCredentials(Credentials, frozen=True):
+    api_key: SecretStr | None = Field(
+        default_factory=lambda: secret_from_env("TAVILY_API_KEY")
     )
 
 

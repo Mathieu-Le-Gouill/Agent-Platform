@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 from collections.abc import AsyncIterator
 from importlib.metadata import entry_points
@@ -11,6 +12,11 @@ from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
 
 from agent_platform.agents.tools.base import Tool, ToolStreamChunk
+from agent_platform.agents.tools.call_context import (
+    ToolCallContext,
+    bind_tool_call,
+    idempotency_key_for,
+)
 from agent_platform.agents.tools.errors import (
     ToolCallValidationError,
     ToolNotFoundError,
@@ -23,6 +29,7 @@ from agent_platform.core.schemas.message import (
     ToolMessage,
     ToolResult,
 )
+from agent_platform.core.usage import UsageLimitExceeded
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +46,10 @@ def is_tool_validation_error(message: ToolMessage) -> bool:
 class ToolRegistry:
     _tools: dict[str, Tool]
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_result_chars: int | None = 20_000) -> None:
+        """`max_result_chars` caps the content of a tool message built by
+        `call_and_wrap()`; `None` keeps results whole."""
+        self._max_result_chars = max_result_chars
         self._tools = {}
         self._timeouts: dict[str, float] = {}
         self._semaphores: dict[str, asyncio.Semaphore] = {}
@@ -103,16 +113,24 @@ class ToolRegistry:
         tool = self.get(call.name)
         self._validate_arguments(tool, call)
         timeout = self._timeouts.get(call.name)
-        if timeout is None:
-            return await tool.run(**call.arguments)
-        try:
-            return await asyncio.wait_for(tool.run(**call.arguments), timeout=timeout)
-        except TimeoutError as exc:
-            raise ToolTimeoutError(
-                f"Tool '{call.name}' timed out after {timeout}s"
-            ) from exc
+        # Bound before `wait_for` starts its task, which copies the context.
+        with bind_tool_call(_call_context(call)):
+            if timeout is None:
+                return await tool.run(**call.arguments)
+            try:
+                return await asyncio.wait_for(
+                    tool.run(**call.arguments), timeout=timeout
+                )
+            except TimeoutError as exc:
+                raise ToolTimeoutError(
+                    f"Tool '{call.name}' timed out after {timeout}s"
+                ) from exc
 
     def _validate_arguments(self, tool: Tool, call: ToolCall) -> None:
+        if call.arguments_error is not None:
+            raise ToolCallValidationError(
+                f"Invalid JSON arguments for tool '{call.name}': {call.arguments_error}"
+            )
         if tool.input_schema is BaseModel:
             return
         try:
@@ -145,9 +163,10 @@ class ToolRegistry:
                 metadata: dict[str, Any] = {}
                 try:
                     raw = await self.resolve_call(call)
-                    content = str(raw) if raw is not None else ""
+                    content = _serialize_result(raw, self._max_result_chars)
                     is_error = False
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, UsageLimitExceeded):
+                    # A passed limit stops the run, not just this tool call.
                     raise
                 except ToolCallValidationError as exc:
                     logger.info("Tool call '%s' failed argument validation", call.name)
@@ -194,11 +213,12 @@ class ToolRegistry:
                 streamed: list[str] = []
                 try:
                     self._validate_arguments(tool, call)
-                    async for delta in tool.astream(**call.arguments):
+                    async for delta in _astream_in_call_context(tool, call):
                         streamed.append(delta)
                         yield ToolStreamChunk(tool_call_id=call.id, delta=delta)
                     yield ToolStreamChunk(tool_call_id=call.id, delta="", is_final=True)
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, UsageLimitExceeded):
+                    # A passed limit stops the run, not just this tool call.
                     raise
                 except ToolCallValidationError as exc:
                     logger.info("Tool call '%s' failed argument validation", call.name)
@@ -234,3 +254,55 @@ class ToolRegistry:
 
     def __iter__(self):
         return iter(self._tools.values())
+
+
+def _jsonable(value: Any) -> Any:
+    """Return `value` with pydantic models dumped, containers walked and every
+    `bytes` replaced by a `<N bytes>` placeholder, so binary payloads never
+    reach the conversation."""
+    if isinstance(value, bytes):
+        return f"<{len(value)} bytes>"
+    if isinstance(value, BaseModel):
+        return _jsonable(value.model_dump())
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    return value
+
+
+def _serialize_result(raw: Any, max_chars: int | None) -> str:
+    """Render a tool result as message content: `""` for `None`, a `str` as is,
+    anything else as JSON (`str()` for what JSON cannot encode). Content longer
+    than `max_chars` is cut, with a marker naming the original length."""
+    if raw is None:
+        content = ""
+    elif isinstance(raw, str):
+        content = raw
+    else:
+        content = json.dumps(_jsonable(raw), default=str, ensure_ascii=False)
+    if max_chars is not None and len(content) > max_chars:
+        return (
+            f"{content[:max_chars]}\n[truncated: result was {len(content)} characters]"
+        )
+    return content
+
+
+def _call_context(call: ToolCall) -> ToolCallContext:
+    return ToolCallContext(
+        tool_name=call.name, idempotency_key=idempotency_key_for(call.id)
+    )
+
+
+async def _astream_in_call_context(tool: Tool, call: ToolCall) -> AsyncIterator[str]:
+    """Yield the tool's deltas, with the call context bound only while the
+    tool's generator advances, so the consumer holding a delta never sees it."""
+    stream = aiter(tool.astream(**call.arguments))
+    context = _call_context(call)
+    while True:
+        try:
+            with bind_tool_call(context):
+                delta = await anext(stream)
+        except StopAsyncIteration:
+            return
+        yield delta

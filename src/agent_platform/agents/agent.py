@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 
 from pydantic import BaseModel
-from pydantic import ValidationError as PydanticValidationError
 
 from agent_platform.agents.errors import AgentRecoveryExhausted, AgentThinkError
 from agent_platform.agents.guardrails import (
@@ -18,25 +17,39 @@ from agent_platform.agents.tools.registry import (
     TOOL_CALL_VALIDATION_ERROR_KEY,
     ToolRegistry,
 )
-from agent_platform.agents.validation import retry_once_on_invalid
 from agent_platform.core.cost import CostEstimator
+from agent_platform.core.errors import PlatformError, RecoveryExhausted
 from agent_platform.core.interfaces.llm.base import BaseLLMProvider
 from agent_platform.core.interfaces.llm.config import GenerationConfig
-from agent_platform.core.interfaces.llm.response import ResponseFormat, StreamChunk
+from agent_platform.core.interfaces.llm.response import (
+    ResponseFormat,
+    StreamChunk,
+    ToolCallDelta,
+)
+from agent_platform.core.interfaces.llm.structured import (
+    StructuredOutputError,
+    schema_config,
+    schema_correction,
+    schema_error,
+)
+from agent_platform.core.interfaces.llm.tool_calls import assemble_tool_calls
 from agent_platform.core.middleware import MiddlewarePipeline
 from agent_platform.core.observability import ModelCost, emit
+from agent_platform.core.retry import retry_once_on_invalid
 from agent_platform.core.schemas.message import (
     AssistantMessage,
     Message,
     Prompt,
     ToolMessage,
     ToolResult,
-    UserMessage,
 )
 from agent_platform.core.schemas.token import TokenUsage
 from agent_platform.core.token_usage import TokenUsageAggregator
+from agent_platform.core.usage import UsageLimitExceeded, charge_tool_calls
 
 logger = logging.getLogger(__name__)
+
+_Generate = Callable[[list[Message]], Awaitable[AssistantMessage]]
 
 
 class Agent:
@@ -47,7 +60,7 @@ class Agent:
         llm: BaseLLMProvider,
         tool_registry: ToolRegistry | None = None,
         system_prompt: str | None = None,
-        model: str = "default",
+        model: str = "",
         generation_config: GenerationConfig | None = None,
         guardrails: list[Guardrail] | None = None,
         response_schema: type[BaseModel] | None = None,
@@ -90,10 +103,14 @@ class Agent:
         return self._usage_aggregator.total_for(self._usage_key)
 
     @property
+    def cost_estimator(self) -> CostEstimator | None:
+        return self._cost_estimator
+
+    @property
     def estimated_cost(self) -> float | None:
         """Estimated dollar cost of `token_usage` so far, or `None` when no
-        `cost_estimator` was injected (as opposed to `0.0`, a priced-but-free
-        result, which a missing estimator can't produce)."""
+        `cost_estimator` was injected or it has no price for `model` (as
+        opposed to `0.0`, a priced-but-free result)."""
         if self._cost_estimator is None:
             return None
         return self._cost_estimator.cost_for(self._model, self.token_usage)
@@ -115,18 +132,14 @@ class Agent:
 
     def _build_generation_config(self) -> GenerationConfig:
         config = self._generation_config or GenerationConfig()
-        if not config.model:
+        # An empty model leaves the choice to the model the provider is bound to.
+        if not config.model and self._model:
             config = config.model_copy(update={"model": self._model})
         if (
             self._response_schema is not None
             and config.response_format is ResponseFormat.TEXT
         ):
-            config = config.model_copy(
-                update={
-                    "response_format": ResponseFormat.JSON_SCHEMA,
-                    "json_schema": self._response_schema.model_json_schema(),
-                }
-            )
+            config = schema_config(config, self._response_schema)
         return config
 
     def _build_call_args(
@@ -148,68 +161,183 @@ class Agent:
             )
         except asyncio.CancelledError:
             raise
+        except UsageLimitExceeded as exc:
+            if exc.last_response is not None:
+                self._record_usage(exc.last_response.usage)
+            exc.turn_message = exc.last_message
+            raise
         except Exception as exc:
-            logger.exception("LLM generation failed in agent '%s'", self._name)
-            raise AgentThinkError(f"LLM generation failed: {exc}") from exc
+            raise self._think_error(exc) from exc
+
+        # Recorded first: an empty response was billed all the same.
+        self._record_usage(response.usage)
 
         if response.message is None:
             raise AgentThinkError("LLM returned empty response")
 
-        self._record_usage(response.usage)
-
         return response.message
+
+    def _think_error(self, cause: Exception) -> AgentThinkError:
+        """Return the error for a failed LLM call, carrying the cause's contract.
+
+        The message never repeats the cause's text, which may echo the prompt;
+        the cause stays reachable through `__cause__`. No traceback is logged:
+        the layer that finally handles the error logs it once.
+        """
+        message = f"LLM call failed in agent '{self._name}'"
+        if isinstance(cause, PlatformError):
+            return AgentThinkError(
+                message,
+                code=cause.code,
+                retryable=cause.retryable,
+                retry_after=cause.retry_after,
+            )
+        return AgentThinkError(message, code="llm_error")
 
     def _record_usage(self, usage: TokenUsage) -> None:
         """Aggregate `usage`, and price it onto the enclosing span when possible.
 
-        The chat span belongs to the provider and is already closed by now, so
-        the cost lands on whatever span encloses this call (`invoke_agent`
-        under an executor). Several model calls can share that span, in which
-        case the attribute reports the latest one while the cost histogram
-        keeps every call.
+        The cost lands on the span current at this point. After `agenerate`
+        the provider's chat span is already closed, so that is the enclosing
+        span (`invoke_agent` under an executor), which several model calls can
+        share: the attribute then reports the latest one while the cost
+        histogram keeps every call. A stream yields its usage chunk while the
+        chat span is still open, so a streamed call's cost lands on its own
+        chat span.
         """
         if self._usage_aggregator is not None:
             self._usage_aggregator.record(self._usage_key, usage)
         if self._cost_estimator is None:
             return
-        emit(
-            ModelCost(
-                agent_name=self._name,
-                model=self._model,
-                cost=self._cost_estimator.cost_for(self._model, usage),
+        cost = self._cost_estimator.cost_for(self._model, usage)
+        if cost is None:
+            return
+        emit(ModelCost(agent_name=self._name, model=self._model, cost=cost))
+
+    async def _generate_from_stream(
+        self, messages: list[Message]
+    ) -> tuple[AssistantMessage, list[str]]:
+        """Consume `think_stream()` into one message and its text deltas."""
+        deltas: list[str] = []
+        tool_call_deltas: list[ToolCallDelta] = []
+
+        def assembled() -> AssistantMessage:
+            return AssistantMessage(
+                content="".join(deltas),
+                tool_calls=assemble_tool_calls(tool_call_deltas),
             )
-        )
+
+        try:
+            async for chunk in self.think_stream(messages):
+                if chunk.delta:
+                    deltas.append(chunk.delta)
+                tool_call_deltas.extend(chunk.tool_call_deltas)
+        except UsageLimitExceeded as exc:
+            # Raised after the whole billed response was streamed: keep it.
+            if exc.last_message is None and (deltas or tool_call_deltas):
+                exc.last_message = assembled()
+            exc.turn_message = exc.last_message
+            raise
+        return assembled(), deltas
 
     async def _generate_with_guardrails(
-        self, messages: list[Message]
+        self, messages: list[Message], generate: _Generate
     ) -> AssistantMessage:
         if self._guardrail_pipeline is None:
-            return await self._generate(messages)
+            return await generate(messages)
 
+        pipeline = self._guardrail_pipeline
         ctx = GuardrailContext(messages=messages)
-        return await self._guardrail_pipeline.run(
-            ctx, lambda c: self._generate(c.messages)
-        )
+        own_limit: UsageLimitExceeded | None = None
+
+        async def operation(c: GuardrailContext) -> AssistantMessage:
+            nonlocal own_limit
+            try:
+                return await generate(c.messages)
+            except UsageLimitExceeded as exc:
+                own_limit = exc
+                raise
+
+        try:
+            return await pipeline.run(ctx, operation)
+        except UsageLimitExceeded as exc:
+            reply, exc.turn_message = exc.turn_message, None
+            # A limit a guardrail's own call raised carries no reply of this
+            # agent's, even if that call was another Agent's.
+            if exc is own_limit and reply is not None:
+                exc.turn_message = await self._checked_limited_reply(
+                    pipeline, ctx, reply
+                )
+            raise
+
+    async def _checked_limited_reply(
+        self,
+        pipeline: MiddlewarePipeline[GuardrailContext, AssistantMessage],
+        ctx: GuardrailContext,
+        reply: AssistantMessage,
+    ) -> AssistantMessage | None:
+        """Run the output guardrails on a reply that crossed a usage limit.
+
+        The limit was raised before the pipeline's `after` hooks could see the
+        reply, and an unchecked reply must not join the conversation. Any
+        failure drops it (fail closed); the limit stays the error the caller
+        gets, so a guardrail's error, a second limit included, is only logged.
+        """
+        try:
+            return await pipeline.after(ctx, reply)
+        except Exception as exc:  # noqa: BLE001 - fail closed, the limit is re-raised
+            logger.info(
+                "Agent '%s' dropped the reply that crossed a usage limit: "
+                "an output guardrail did not pass it (%s)",
+                self._name,
+                type(exc).__name__,
+            )
+            return None
 
     def _check_response_schema(self, assistant_msg: AssistantMessage) -> str | None:
         if assistant_msg.tool_calls or self._response_schema is None:
             return None
-        try:
-            self._response_schema.model_validate_json(assistant_msg.text)
-        except PydanticValidationError as exc:
-            return str(exc)
-        return None
+        return schema_error(self._response_schema, assistant_msg.text)
 
     async def think(self, messages: list[Message]) -> AssistantMessage:
+        return await self._think_checked(messages, self._generate)
+
+    async def think_from_stream(
+        self, messages: list[Message]
+    ) -> tuple[AssistantMessage, list[str]]:
+        """Runs the model as a stream and returns the checked message with the
+        text deltas a caller may emit.
+
+        Guardrails and the response-schema retry behave as in `think()`. The
+        deltas come from the accepted attempt only, so a client never sees the
+        text of a rejected attempt. When a guardrail short-circuits or rewrites
+        the text, the original deltas no longer match it and the deltas become
+        the final text alone.
+        """
+        deltas: list[str] = []
+
+        async def generate(msgs: list[Message]) -> AssistantMessage:
+            nonlocal deltas
+            message, deltas = await self._generate_from_stream(msgs)
+            return message
+
+        message = await self._think_checked(messages, generate)
+        if "".join(deltas) != message.text:
+            deltas = [message.text] if message.text else []
+        return message, deltas
+
+    async def _think_checked(
+        self, messages: list[Message], generate: _Generate
+    ) -> AssistantMessage:
         if self._response_schema is None:
-            return await self._generate_with_guardrails(messages)
+            return await self._generate_with_guardrails(messages, generate)
 
         working_messages = messages
         last_msg: AssistantMessage | None = None
 
         async def attempt() -> AssistantMessage:
             nonlocal last_msg
-            last_msg = await self._generate_with_guardrails(working_messages)
+            last_msg = await self._generate_with_guardrails(working_messages, generate)
             return last_msg
 
         async def correct(error: str) -> None:
@@ -218,13 +346,7 @@ class Agent:
             working_messages = [
                 *messages,
                 last_msg,
-                UserMessage(
-                    content=(
-                        "Your previous response did not match the required JSON "
-                        f"schema: {error}. Respond again with valid JSON only, "
-                        "matching the schema exactly."
-                    )
-                ),
+                schema_correction(error),
             ]
 
         try:
@@ -233,9 +355,15 @@ class Agent:
                 check=self._check_response_schema,
                 correct=correct,
             )
-        except AgentRecoveryExhausted as exc:
-            result: AssistantMessage = exc.last_result
-            return result
+        except StructuredOutputError:
+            # Raised by a structured call inside the attempt (a guardrail, say),
+            # not by this retry: its last_result is not an AssistantMessage.
+            raise
+        except RecoveryExhausted as exc:
+            raise AgentRecoveryExhausted(
+                f"Agent '{self._name}' could not produce a valid response",
+                last_message=exc.last_result,
+            ) from exc
 
     async def think_stream(self, messages: list[Message]) -> AsyncIterator[StreamChunk]:
         prompt, config, tools = self._build_call_args(messages)
@@ -247,13 +375,18 @@ class Agent:
                 if chunk.usage is not None:
                     self._record_usage(chunk.usage)
                 yield chunk
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, UsageLimitExceeded):
             raise
         except Exception as exc:
-            logger.exception("LLM streaming failed in agent '%s'", self._name)
-            raise AgentThinkError(f"LLM streaming failed: {exc}") from exc
+            raise self._think_error(exc) from exc
 
     async def act(self, assistant_message: AssistantMessage) -> list[ToolMessage]:
+        """Run the message's tool calls concurrently.
+
+        Raises `UsageLimitExceeded`, running none of them, when they would pass
+        a `tool_calls_limit`.
+        """
+        charge_tool_calls(len(assistant_message.tool_calls))
         return list(
             await asyncio.gather(
                 *(
@@ -266,6 +399,7 @@ class Agent:
     async def act_stream(
         self, assistant_message: AssistantMessage
     ) -> AsyncIterator[ToolStreamChunk | ToolMessage]:
+        charge_tool_calls(len(assistant_message.tool_calls))
         for tc in assistant_message.tool_calls:
             content = ""
             is_error = False

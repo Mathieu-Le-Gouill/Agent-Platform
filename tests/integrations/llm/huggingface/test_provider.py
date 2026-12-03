@@ -1,7 +1,9 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+from huggingface_hub.errors import HfHubHTTPError, InferenceTimeoutError
 from pydantic import BaseModel, SecretStr
 
 from agent_platform.agents.tools.base import Tool
@@ -20,6 +22,7 @@ from agent_platform.core.schemas.message import (
     ToolResult,
     UserMessage,
 )
+from agent_platform.core.schemas.token import TokenUsage
 from agent_platform.integrations.credentials import HuggingFaceCredentials
 from agent_platform.integrations.llm.huggingface.config import (
     HuggingFaceGenerationConfig,
@@ -37,38 +40,15 @@ from agent_platform.integrations.llm.huggingface.mappers import (
     to_native_params as _to_native_params,
 )
 from agent_platform.integrations.llm.huggingface.provider import HuggingFaceLLM
+from tests.helpers import (
+    make_chat_completion,
+    make_chat_completion_chunk,
+    make_chat_tool_call,
+)
 
 
 def _creds(key: str = "hf_test") -> HuggingFaceCredentials:
     return HuggingFaceCredentials(api_key=SecretStr(key))
-
-
-def _tool_call(id: str, name: str, arguments: str) -> SimpleNamespace:
-    return SimpleNamespace(
-        id=id, function=SimpleNamespace(name=name, arguments=arguments)
-    )
-
-
-def _response(
-    content: str | None,
-    tool_calls: list[SimpleNamespace] | None = None,
-    prompt_tokens: int = 0,
-    completion_tokens: int = 0,
-    finish_reason: str | None = "stop",
-    id: str = "resp-1",
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        id=id,
-        choices=[
-            SimpleNamespace(
-                message=SimpleNamespace(content=content, tool_calls=tool_calls),
-                finish_reason=finish_reason,
-            )
-        ],
-        usage=SimpleNamespace(
-            prompt_tokens=prompt_tokens, completion_tokens=completion_tokens
-        ),
-    )
 
 
 class TestBlockToNative:
@@ -87,6 +67,11 @@ class TestBlockToNative:
 
     def test_image_block_document_base64(self):
         doc = ImageDocument(content=b"\x89PNG", format=ImageFormat.PNG)
+        result = _block_to_native(ImageBlock(image=doc))
+        assert result["image_url"]["url"].startswith("data:image/png;base64,")
+
+    def test_image_block_unknown_format_falls_back_to_png(self):
+        doc = ImageDocument(content=b"\x89PNG")
         result = _block_to_native(ImageBlock(image=doc))
         assert result["image_url"]["url"].startswith("data:image/png;base64,")
 
@@ -164,6 +149,23 @@ class TestToNativeParams:
         result = _to_native_params(cfg)
         assert "temperature" not in result
         assert "extra_body" not in result
+
+    def test_unsupported_generic_fields_warn_and_are_not_sent(self, caplog):
+        cfg = HuggingFaceGenerationConfig(
+            reasoning_effort="low", parallel_tool_calls=True
+        )
+        with caplog.at_level("WARNING"):
+            result = _to_native_params(cfg, has_tools=True)
+        assert "reasoning_effort" not in result
+        assert "parallel_tool_calls" not in result
+        assert "reasoning_effort is ignored" in caplog.text
+        assert "parallel_tool_calls is ignored" in caplog.text
+
+    def test_parallel_tool_calls_without_tools_does_not_warn(self, caplog):
+        cfg = HuggingFaceGenerationConfig(parallel_tool_calls=True)
+        with caplog.at_level("WARNING"):
+            _to_native_params(cfg)
+        assert caplog.text == ""
 
     def test_temperature_zero_is_sent(self):
         # Regression: `if config.temperature:` used to drop an explicit 0.0.
@@ -255,13 +257,35 @@ class TestToNativeParams:
         result = _to_native_params(cfg)
         assert result["response_format"] == {
             "type": "json_schema",
-            "json_schema": {"name": "response", "schema": schema},
+            "json_schema": {"name": "response", "schema": schema, "strict": True},
         }
+
+    def test_response_format_json_schema_name_comes_from_the_title(self):
+        schema = {"title": "Weather Report", "type": "object", "properties": {}}
+        cfg = HuggingFaceGenerationConfig(
+            response_format=ResponseFormat.JSON_SCHEMA, json_schema=schema
+        )
+        result = _to_native_params(cfg)
+        assert result["response_format"]["json_schema"]["name"] == "WeatherReport"
+        assert result["response_format"]["json_schema"]["strict"] is True
 
 
 class TestFromNative:
+    def test_model_is_the_one_the_vendor_served(self):
+        response = make_chat_completion("Hi", model="test/model-served")
+        result = _from_native_response(response, model="test/model")
+        assert result.model == "test/model-served"
+
+    @pytest.mark.parametrize("served", [None, ""])
+    def test_model_falls_back_to_requested_without_a_served_id(self, served):
+        response = make_chat_completion("Hi", model=served)
+        result = _from_native_response(response, model="test/model")
+        assert result.model == "test/model"
+
     def test_simple_message(self):
-        response = _response("Hello world", prompt_tokens=1, completion_tokens=2)
+        response = make_chat_completion(
+            "Hello world", prompt_tokens=1, completion_tokens=2
+        )
         result = _from_native_response(response, model="test/model")
         assert result.message.content == "Hello world"
         assert result.message.tool_calls == []
@@ -271,9 +295,11 @@ class TestFromNative:
         assert result.usage.output_tokens == 2
 
     def test_with_tool_calls(self):
-        response = _response(
+        response = make_chat_completion(
             None,
-            tool_calls=[_tool_call("call_abc", "get_weather", '{"location": "Paris"}')],
+            tool_calls=[
+                make_chat_tool_call("call_abc", "get_weather", '{"location": "Paris"}')
+            ],
         )
         result = _from_native_response(response, model="test/model")
         tc = result.message.tool_calls[0]
@@ -282,7 +308,7 @@ class TestFromNative:
         assert tc.arguments == {"location": "Paris"}
 
     def test_no_tool_calls(self):
-        response = _response("Hi")
+        response = make_chat_completion("Hi")
         result = _from_native_response(response, model="test/model")
         assert result.message.tool_calls == []
 
@@ -292,12 +318,17 @@ class TestHuggingFaceLLMConstruction:
         provider = HuggingFaceLLM(_creds("hf_123"))
         assert provider._credentials.api_key.get_secret_value() == "hf_123"
 
-    def test_default_config(self):
-        provider = HuggingFaceLLM()
-        cfg = provider._default_config()
+    def test_the_bound_model_and_options_resolve_into_the_provider_config(self):
+        provider = HuggingFaceLLM(
+            model="deepseek-ai/DeepSeek-R1-0528", options={"provider": "cerebras"}
+        )
+        cfg = provider._resolve(None)
         assert isinstance(cfg, HuggingFaceGenerationConfig)
-        assert cfg.repo_id == "deepseek-ai/DeepSeek-R1-0528"
-        assert cfg.provider == "auto"
+        assert cfg.model == "deepseek-ai/DeepSeek-R1-0528"
+        assert cfg.provider == "cerebras"
+
+    def test_the_provider_defaults_to_auto(self):
+        assert HuggingFaceLLM(model="m")._resolve(None).provider == "auto"
 
     def test_tool_to_schema(self):
         class _Input(BaseModel):
@@ -311,7 +342,7 @@ class TestHuggingFaceLLMConstruction:
             async def run(self, **kwargs):
                 return "ok"
 
-        provider = HuggingFaceLLM(_creds())
+        provider = HuggingFaceLLM(_creds(), model="test/model")
         schema = provider._tool_to_schema(_SchemaTool())
         assert schema["type"] == "function"
         assert schema["function"]["name"] == "test_tool"
@@ -319,26 +350,48 @@ class TestHuggingFaceLLMConstruction:
     def test_missing_credential_error(self):
         provider = HuggingFaceLLM()
         provider._credentials = HuggingFaceCredentials()
-        cfg = HuggingFaceGenerationConfig(repo_id="test/model")
+        cfg = HuggingFaceGenerationConfig(model="test/model")
         with pytest.raises(
             MissingCredentialError, match="Hugging Face Hub API token is required"
         ):
             provider._async_client(cfg)
 
     def test_client_kwargs(self, mocker):
-        provider = HuggingFaceLLM(_creds())
-        cfg = HuggingFaceGenerationConfig(repo_id="test/model", provider="cerebras")
+        provider = HuggingFaceLLM(_creds(), model="test/model")
+        cfg = HuggingFaceGenerationConfig(model="test/model", provider="cerebras")
         kwargs = provider._client_kwargs(cfg)
         assert kwargs["model"] == "test/model"
         assert kwargs["provider"] == "cerebras"
         assert kwargs["token"] == "hf_test"
-        assert "timeout" not in kwargs
+        assert kwargs["timeout"] == 120.0
 
     def test_client_kwargs_explicit_timeout(self):
-        provider = HuggingFaceLLM(_creds())
+        provider = HuggingFaceLLM(_creds(), model="test/model")
         cfg = HuggingFaceGenerationConfig(timeout=30.0)
         kwargs = provider._client_kwargs(cfg)
         assert kwargs["timeout"] == 30.0
+
+    @staticmethod
+    def _status_error(status: int) -> HfHubHTTPError:
+        response = httpx.Response(status, request=httpx.Request("POST", "http://x"))
+        return HfHubHTTPError("boom", response=response)
+
+    @pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
+    def test_a_client_error_is_not_transient(self, status):
+        provider = HuggingFaceLLM(_creds(), model="test/model")
+        assert provider._is_transient(self._status_error(status)) is False
+
+    @pytest.mark.parametrize("status", [408, 409, 429, 500, 503])
+    def test_a_temporary_status_is_transient(self, status):
+        provider = HuggingFaceLLM(_creds(), model="test/model")
+        assert provider._is_transient(self._status_error(status)) is True
+
+    def test_a_timeout_or_connection_error_is_transient(self):
+        provider = HuggingFaceLLM(_creds(), model="test/model")
+
+        assert provider._is_transient(InferenceTimeoutError("slow"))
+        assert provider._is_transient(httpx.ConnectError("down"))
+        assert provider._is_transient(ValueError("other")) is False
 
 
 class TestHuggingFaceLLMGenerate:
@@ -348,11 +401,11 @@ class TestHuggingFaceLLMGenerate:
         )
         mock_client = MagicMock()
         mock_client_cls.return_value = mock_client
-        mock_client.chat_completion.return_value = _response("Sync hello")
+        mock_client.chat_completion.return_value = make_chat_completion("Sync hello")
 
-        provider = HuggingFaceLLM(_creds())
+        provider = HuggingFaceLLM(_creds(), model="test/model")
         prompt = Prompt(messages=[UserMessage(content="Hi")])
-        config = HuggingFaceGenerationConfig(repo_id="test/model")
+        config = HuggingFaceGenerationConfig(model="test/model")
         result = provider.generate(prompt, config=config)
 
         assert result.message.content == "Sync hello"
@@ -375,11 +428,11 @@ class TestHuggingFaceLLMGenerate:
         )
         mock_client = MagicMock()
         mock_client_cls.return_value = mock_client
-        mock_client.chat_completion.return_value = _response("ok")
+        mock_client.chat_completion.return_value = make_chat_completion("ok")
 
-        provider = HuggingFaceLLM(_creds())
+        provider = HuggingFaceLLM(_creds(), model="test/model")
         prompt = Prompt(messages=[UserMessage(content="Hi")])
-        config = HuggingFaceGenerationConfig(repo_id="test/model")
+        config = HuggingFaceGenerationConfig(model="test/model")
         provider.generate(prompt, config=config, tools=[_SchemaTool()])
 
         _, kwargs = mock_client.chat_completion.call_args
@@ -391,11 +444,13 @@ class TestHuggingFaceLLMGenerate:
         )
         mock_client = MagicMock()
         mock_client_cls.return_value = mock_client
-        mock_client.chat_completion = AsyncMock(return_value=_response("Async hello"))
+        mock_client.chat_completion = AsyncMock(
+            return_value=make_chat_completion("Async hello")
+        )
 
-        provider = HuggingFaceLLM(_creds())
+        provider = HuggingFaceLLM(_creds(), model="test/model")
         prompt = Prompt(messages=[UserMessage(content="Hi")])
-        config = HuggingFaceGenerationConfig(repo_id="test/model")
+        config = HuggingFaceGenerationConfig(model="test/model")
         result = await provider.agenerate(prompt, config=config)
 
         assert result.message.content == "Async hello"
@@ -417,11 +472,11 @@ class TestHuggingFaceLLMGenerate:
         )
         mock_client = MagicMock()
         mock_client_cls.return_value = mock_client
-        mock_client.chat_completion = AsyncMock(return_value=_response("ok"))
+        mock_client.chat_completion = AsyncMock(return_value=make_chat_completion("ok"))
 
-        provider = HuggingFaceLLM(_creds())
+        provider = HuggingFaceLLM(_creds(), model="test/model")
         prompt = Prompt(messages=[UserMessage(content="Hi")])
-        config = HuggingFaceGenerationConfig(repo_id="test/model")
+        config = HuggingFaceGenerationConfig(model="test/model")
         await provider.agenerate(prompt, config=config, tools=[_SchemaTool()])
 
         _, kwargs = mock_client.chat_completion.call_args
@@ -441,14 +496,14 @@ class TestHuggingFaceLLMGenerate:
             calls["n"] += 1
             if calls["n"] < 2:
                 raise ConnectionError("transient")
-            return _response("ok")
+            return make_chat_completion("ok")
 
         mock_client.chat_completion = flaky
 
-        provider = HuggingFaceLLM(_creds())
+        provider = HuggingFaceLLM(_creds(), model="test/model")
         prompt = Prompt(messages=[UserMessage(content="Hi")])
         result = await provider.agenerate(
-            prompt, config=HuggingFaceGenerationConfig(repo_id="test/model")
+            prompt, config=HuggingFaceGenerationConfig(model="test/model")
         )
         assert calls["n"] == 2
         assert result.message.content == "ok"
@@ -465,15 +520,44 @@ class TestHuggingFaceLLMGenerate:
 
         mock_client.chat_completion = always_fails
 
-        provider = HuggingFaceLLM(_creds())
+        provider = HuggingFaceLLM(_creds(), model="test/model")
         prompt = Prompt(messages=[UserMessage(content="Hi")])
-        with pytest.raises(ProviderError, match="LLM generation failed"):
+        with pytest.raises(ProviderError) as caught:
             await provider.agenerate(
-                prompt, config=HuggingFaceGenerationConfig(repo_id="test/model")
+                prompt, config=HuggingFaceGenerationConfig(model="test/model")
             )
+        assert caught.value.code == "provider_unavailable"
 
 
 class TestHuggingFaceLLMStream:
+    async def _stream_models(self, mocker, served: list[str | None]):
+        mock_client_cls = mocker.patch(
+            "agent_platform.integrations.llm.huggingface.provider.AsyncInferenceClient"
+        )
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+        chunks = [make_chat_completion_chunk(content="x", model=m) for m in served]
+
+        async def _gen():
+            for chunk in chunks:
+                yield chunk
+
+        mock_client.chat_completion = AsyncMock(return_value=_gen())
+        provider = HuggingFaceLLM(_creds(), model="test/model")
+        prompt = Prompt(messages=[UserMessage(content="Hi")])
+        config = HuggingFaceGenerationConfig(model="test/model")
+        return [c.model async for c in provider.stream(prompt, config=config)]
+
+    async def test_the_final_chunk_alone_carries_the_first_served_model(self, mocker):
+        models = await self._stream_models(mocker, [None, "test/model-v2", "later"])
+
+        assert models == [None, None, None, "test/model-v2"]
+
+    async def test_the_final_chunk_falls_back_to_the_requested_model(self, mocker):
+        models = await self._stream_models(mocker, [None, ""])
+
+        assert models == [None, None, "test/model"]
+
     async def test_stream_yields_text_and_usage(self, mocker):
         mock_client_cls = mocker.patch(
             "agent_platform.integrations.llm.huggingface.provider.AsyncInferenceClient"
@@ -482,23 +566,10 @@ class TestHuggingFaceLLMStream:
         mock_client_cls.return_value = mock_client
 
         chunks = [
+            make_chat_completion_chunk(content="Hello"),
+            make_chat_completion_chunk(content=" World", finish_reason="length"),
             SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        delta=SimpleNamespace(content="Hello", tool_calls=None)
-                    )
-                ],
-                usage=None,
-            ),
-            SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        delta=SimpleNamespace(content=" World", tool_calls=None)
-                    )
-                ],
-                usage=None,
-            ),
-            SimpleNamespace(
+                model=None,
                 choices=[],
                 usage=SimpleNamespace(prompt_tokens=5, completion_tokens=10),
             ),
@@ -510,18 +581,18 @@ class TestHuggingFaceLLMStream:
 
         mock_client.chat_completion = AsyncMock(return_value=_gen())
 
-        provider = HuggingFaceLLM(_creds())
+        provider = HuggingFaceLLM(_creds(), model="test/model")
         prompt = Prompt(messages=[UserMessage(content="Hi")])
-        config = HuggingFaceGenerationConfig(repo_id="test/model")
+        config = HuggingFaceGenerationConfig(model="test/model")
         results = [c async for c in provider.stream(prompt, config=config)]
 
-        assert results[0].delta == "Hello"
-        assert results[1].delta == " World"
-        assert results[2].delta == ""
-        assert results[2].usage.input_tokens == 5
-        assert results[2].usage.output_tokens == 10
-        assert results[3].delta == ""
-        assert results[3].finish_reason == FinishReason.STOP
+        _, kwargs = mock_client.chat_completion.call_args
+        assert kwargs["stream_options"].include_usage is True
+        assert [c.delta for c in results] == ["Hello", " World", ""]
+        assert [c.usage for c in results if c.usage is not None] == [
+            TokenUsage(input_tokens=5, output_tokens=10)
+        ]
+        assert results[-1].finish_reason == FinishReason.LENGTH
 
     async def test_stream_with_no_chunks(self, mocker):
         mock_client_cls = mocker.patch(
@@ -536,14 +607,15 @@ class TestHuggingFaceLLMStream:
 
         mock_client.chat_completion = AsyncMock(return_value=_gen())
 
-        provider = HuggingFaceLLM(_creds())
+        provider = HuggingFaceLLM(_creds(), model="test/model")
         prompt = Prompt(messages=[UserMessage(content="Hi")])
-        config = HuggingFaceGenerationConfig(repo_id="test/model")
+        config = HuggingFaceGenerationConfig(model="test/model")
         results = [c async for c in provider.stream(prompt, config=config)]
 
         assert len(results) == 1
         assert results[0].delta == ""
-        assert results[0].finish_reason == FinishReason.STOP
+        assert results[0].usage == TokenUsage()
+        assert results[0].finish_reason == FinishReason.UNKNOWN
 
     async def test_stream_with_tools_yields_tool_call_deltas(self, mocker):
         class _Input(BaseModel):
@@ -564,45 +636,29 @@ class TestHuggingFaceLLMStream:
         mock_client_cls.return_value = mock_client
 
         chunks = [
-            SimpleNamespace(
-                choices=[
+            make_chat_completion_chunk(
+                tool_calls=[
                     SimpleNamespace(
-                        delta=SimpleNamespace(
-                            content=None,
-                            tool_calls=[
-                                SimpleNamespace(
-                                    index=0,
-                                    id="call_1",
-                                    function=SimpleNamespace(
-                                        name="search", arguments=""
-                                    ),
-                                )
-                            ],
-                        )
+                        index=0,
+                        id="call_1",
+                        function=SimpleNamespace(name="search", arguments=""),
+                    )
+                ]
+            ),
+            make_chat_completion_chunk(
+                tool_calls=[
+                    SimpleNamespace(
+                        index=0,
+                        id=None,
+                        function=SimpleNamespace(
+                            name=None, arguments='{"query": "hi"}'
+                        ),
                     )
                 ],
-                usage=None,
+                finish_reason="tool_calls",
             ),
             SimpleNamespace(
-                choices=[
-                    SimpleNamespace(
-                        delta=SimpleNamespace(
-                            content=None,
-                            tool_calls=[
-                                SimpleNamespace(
-                                    index=0,
-                                    id=None,
-                                    function=SimpleNamespace(
-                                        name=None, arguments='{"query": "hi"}'
-                                    ),
-                                )
-                            ],
-                        )
-                    )
-                ],
-                usage=None,
-            ),
-            SimpleNamespace(
+                model=None,
                 choices=[],
                 usage=SimpleNamespace(prompt_tokens=1, completion_tokens=1),
             ),
@@ -614,9 +670,9 @@ class TestHuggingFaceLLMStream:
 
         mock_client.chat_completion = AsyncMock(return_value=_gen())
 
-        provider = HuggingFaceLLM(_creds())
+        provider = HuggingFaceLLM(_creds(), model="test/model")
         prompt = Prompt(messages=[UserMessage(content="Hi")])
-        config = HuggingFaceGenerationConfig(repo_id="test/model")
+        config = HuggingFaceGenerationConfig(model="test/model")
         results = [
             c
             async for c in provider.stream(prompt, config=config, tools=[_SchemaTool()])
@@ -629,3 +685,4 @@ class TestHuggingFaceLLMStream:
         assert deltas[0].id == "call_1"
         assert deltas[0].name == "search"
         assert deltas[1].arguments_delta == '{"query": "hi"}'
+        assert results[-1].finish_reason == FinishReason.TOOL_CALL
