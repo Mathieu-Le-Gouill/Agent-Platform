@@ -197,11 +197,13 @@ class Agent:
     def _record_usage(self, usage: TokenUsage) -> None:
         """Aggregate `usage`, and price it onto the enclosing span when possible.
 
-        The chat span belongs to the provider and is already closed by now, so
-        the cost lands on whatever span encloses this call (`invoke_agent`
-        under an executor). Several model calls can share that span, in which
-        case the attribute reports the latest one while the cost histogram
-        keeps every call.
+        The cost lands on the span current at this point. After `agenerate`
+        the provider's chat span is already closed, so that is the enclosing
+        span (`invoke_agent` under an executor), which several model calls can
+        share: the attribute then reports the latest one while the cost
+        histogram keeps every call. A stream yields its usage chunk while the
+        chat span is still open, so a streamed call's cost lands on its own
+        chat span.
         """
         if self._usage_aggregator is not None:
             self._usage_aggregator.record(self._usage_key, usage)
