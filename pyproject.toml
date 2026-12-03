@@ -184,6 +184,13 @@ where = ["src"]
 [tool.setuptools.package-data]
 agent_platform = ["py.typed"]
 
+[tool.uv]
+# whisperx 3.4.5 caps ctranslate2 below 4.5, whose 4.4.0 library requests an
+# executable stack that newer glibc (current CI runners) refuses to load.
+# whisperx 3.7+ lifts the cap but pins numpy<2.1 and pandas<2.3 for the whole
+# environment. Applies to this project's lock only, not to published metadata.
+override-dependencies = ["ctranslate2>=4.5"]
+
 [tool.ruff]
 line-length = 88
 target-version = "py311"
