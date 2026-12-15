@@ -1,14 +1,21 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import contextmanager
 
 from agent_platform.agents.agent import Agent
 from agent_platform.agents.errors import (
     AgentMaxIterations,
     AgentRecoveryExhausted,
+    InvalidApprovalDecisions,
     ToolApprovalRequired,
+)
+from agent_platform.agents.tools.approval import (
+    ApprovalDecision,
+    Approve,
+    Deny,
+    pending_tool_calls,
 )
 from agent_platform.agents.tools.base import ToolStreamChunk
 from agent_platform.agents.tools.call_context import bind_idempotency_keys
@@ -148,6 +155,11 @@ class _LoopTrace:
         self._run.tool_calls_requested += len(assistant_msg.tool_calls)
         self._run.tool_calls_executed += len(tool_messages)
 
+    def record_decided(self, approved: int) -> None:
+        """Count the approved calls a resumed run executed; the model asked
+        for them in the run that paused, which counted them as requested."""
+        self._run.tool_calls_executed += approved
+
     def finish(self, exit_reason: str) -> None:
         """Stamp the loop's outcome. Only the first call counts, so an
         explicit reason always wins over the fallback in `_traced_loop`.
@@ -201,20 +213,41 @@ class AgentExecutor:
         return result
 
     async def run_with_messages(
-        self, messages: list[Message], *, conversation_id: str | None = None
+        self,
+        messages: list[Message],
+        *,
+        conversation_id: str | None = None,
+        decisions: Mapping[str, ApprovalDecision] | None = None,
     ) -> tuple[str, list[Message]]:
-        return await self._execute(list(messages), conversation_id=conversation_id)
+        """Run the loop on a copy of `messages`; see `run_in_place` for
+        `decisions`."""
+        return await self._execute(
+            list(messages), conversation_id=conversation_id, decisions=decisions
+        )
 
     async def run_in_place(
-        self, messages: list[Message], *, conversation_id: str | None = None
+        self,
+        messages: list[Message],
+        *,
+        conversation_id: str | None = None,
+        decisions: Mapping[str, ApprovalDecision] | None = None,
     ) -> str:
         """Run the loop on `messages` itself and return the final answer text.
 
         Each message of the turn is appended to `messages` as it happens and
         stays there when the loop raises, so a caller can keep the tool calls
         that already ran.
+
+        `decisions` resumes a run paused by `ToolApprovalRequired`: one
+        `Approve` or `Deny` per Pending Tool Call of `messages`, keyed by call
+        id, and required when there are any. Approved calls run under their
+        own id as idempotency key, denied ones answer the model with the
+        denial, then the loop goes on. The resumed run is a new run: its
+        `max_iterations` and run-scope usage limits start from zero.
         """
-        result, _ = await self._execute(messages, conversation_id=conversation_id)
+        result, _ = await self._execute(
+            messages, conversation_id=conversation_id, decisions=decisions
+        )
         return result
 
     async def _think_and_act(
@@ -253,17 +286,10 @@ class AgentExecutor:
             }
         )
 
-    def _pause_if_pending(
-        self,
-        assistant_msg: AssistantMessage,
-        tool_messages: list[ToolMessage],
-        messages: list[Message],
-        trace: _LoopTrace,
-    ) -> None:
+    def _pause_if_pending(self, messages: list[Message], trace: _LoopTrace) -> None:
         """Raise `ToolApprovalRequired` when calls of the kept attempt were
         held back for approval."""
-        answered = {message.result.tool_call_id for message in tool_messages}
-        pending = [call for call in assistant_msg.tool_calls if call.id not in answered]
+        pending = pending_tool_calls(messages)
         if not pending:
             return
         trace.finish(EXIT_APPROVAL_REQUIRED)
@@ -273,6 +299,31 @@ class AgentExecutor:
             pending=pending,
             messages=list(messages),
         )
+
+    async def _apply_decisions(
+        self,
+        pending: list[ToolCall],
+        decisions: Mapping[str, ApprovalDecision],
+        messages: list[Message],
+        trace: _LoopTrace,
+    ) -> None:
+        """Run the approved calls, answer the denied ones, and append every
+        result to `messages` in the order of the model's request."""
+        approved = [call for call in pending if isinstance(decisions[call.id], Approve)]
+        ran = iter(
+            await self._agent.act(AssistantMessage(tool_calls=approved))
+            if approved
+            else []
+        )
+        registry = self._agent.tool_registry
+        for call in pending:
+            decision = decisions[call.id]
+            messages.append(
+                registry.refuse(call, decision.reason)
+                if isinstance(decision, Deny)
+                else next(ran)
+            )
+        trace.record_decided(len(approved))
 
     async def _act(
         self, assistant_msg: AssistantMessage, previous: _PreviousAttempt
@@ -345,8 +396,13 @@ class AgentExecutor:
         )
 
     async def _execute(
-        self, messages: list[Message], *, conversation_id: str | None = None
+        self,
+        messages: list[Message],
+        *,
+        conversation_id: str | None = None,
+        decisions: Mapping[str, ApprovalDecision] | None = None,
     ) -> tuple[str, list[Message]]:
+        pending = _decided_pending_calls(messages, decisions)
         tally = self._run_tally()
         with (
             _traced_loop(
@@ -354,16 +410,18 @@ class AgentExecutor:
             ) as trace,
             _tracking(tally),
         ):
+            if decisions is not None:
+                await self._apply_decisions(pending, decisions, messages, trace)
             for _ in range(self._max_iterations):
                 trace.start_iteration()
                 previous = _PreviousAttempt()
-                assistant_msg, tool_messages = await self._run_turn(
+                assistant_msg, _ = await self._run_turn(
                     lambda: self._think_and_act(messages, previous), messages, trace
                 )
                 if not assistant_msg.tool_calls:
                     trace.finish(EXIT_STOP)
                     return assistant_msg.text, messages
-                self._pause_if_pending(assistant_msg, tool_messages, messages, trace)
+                self._pause_if_pending(messages, trace)
 
             raise self._out_of_iterations(trace)
 
@@ -440,18 +498,44 @@ class AgentExecutor:
                 # Bound around the turn only, never across a `yield` to the
                 # caller, so the binding cannot leak into the caller's context.
                 with _tracking(tally):
-                    assistant_msg, tool_messages = await self._run_turn(
-                        attempt, messages, trace
-                    )
+                    assistant_msg, _ = await self._run_turn(attempt, messages, trace)
                 for event in sink:
                     yield event
 
                 if not assistant_msg.tool_calls:
                     trace.finish(EXIT_STOP)
                     return
-                self._pause_if_pending(assistant_msg, tool_messages, messages, trace)
+                self._pause_if_pending(messages, trace)
 
             raise self._out_of_iterations(trace)
+
+
+def _decided_pending_calls(
+    messages: list[Message], decisions: Mapping[str, ApprovalDecision] | None
+) -> list[ToolCall]:
+    """Return the Pending Tool Calls of `messages` once `decisions` is shown
+    to cover exactly them, raising `InvalidApprovalDecisions` otherwise."""
+    pending = pending_tool_calls(messages)
+    pending_ids = [call.id for call in pending]
+    if decisions is None:
+        if pending:
+            raise InvalidApprovalDecisions(
+                f"Tool calls {pending_ids} are waiting for approval: "
+                "pass decisions to resume"
+            )
+        return []
+    if not pending:
+        raise InvalidApprovalDecisions(
+            "Decisions were given but no tool call is waiting for approval"
+        )
+    missing = [call_id for call_id in pending_ids if call_id not in decisions]
+    extra = [call_id for call_id in decisions if call_id not in pending_ids]
+    if missing or extra:
+        raise InvalidApprovalDecisions(
+            "Decisions must cover exactly the pending tool calls "
+            f"{pending_ids}: missing {missing}, unknown {extra}"
+        )
+    return pending
 
 
 def _tool_call_error(result: _ThinkActResult) -> str | None:

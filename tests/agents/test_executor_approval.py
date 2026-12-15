@@ -1,19 +1,27 @@
 """Tool approval in the executor: a gated tool call pauses the run before it
-runs, raising `ToolApprovalRequired` with the Pending Tool Calls."""
+runs, raising `ToolApprovalRequired` with the Pending Tool Calls, and the
+host resumes it with an Approve or Deny decision per call."""
 
 import pytest
 
-from agent_platform.agents import AgentError, ToolApprovalRequired
+from agent_platform.agents import (
+    AgentError,
+    InvalidApprovalDecisions,
+    ToolApprovalRequired,
+)
 from agent_platform.agents.agent import Agent
 from agent_platform.agents.executor import AgentExecutor
-from agent_platform.agents.tools.registry import ToolRegistry
+from agent_platform.agents.tools import Approve, Deny
+from agent_platform.agents.tools.registry import ToolRegistry, is_tool_validation_error
 from agent_platform.core.schemas.message import (
     AssistantMessage,
+    Message,
     ToolCall,
     ToolMessage,
+    ToolResult,
     UserMessage,
 )
-from agent_platform.core.usage import UsageLimits
+from agent_platform.core.usage import UsageLimitExceeded, UsageLimits
 from tests.helpers.agents import RecordingTool, invoke_agent_span
 from tests.helpers.llm import FakeLLMProvider, usage_response
 
@@ -218,6 +226,257 @@ class TestPauseObservability:
         assert span.attributes["agent.exit_reason"] == "approval_required"
         assert span.attributes["agent.tool_calls_requested"] == 2
         assert span.attributes["agent.tool_calls_executed"] == 1
+
+
+async def _paused(ex: AgentExecutor, user_input: str) -> list[Message]:
+    with pytest.raises(ToolApprovalRequired) as caught:
+        await ex.run_with_messages([UserMessage(content=user_input)])
+    return caught.value.messages
+
+
+def _result_for(messages: list[Message], call_id: str) -> ToolMessage:
+    return next(
+        m
+        for m in messages
+        if isinstance(m, ToolMessage) and m.result.tool_call_id == call_id
+    )
+
+
+class TestResume:
+    async def test_an_approved_call_runs_once_under_its_id(self):
+        pay = RecordingTool()
+        llm = FakeLLMProvider(
+            [_calls(("p1", "pay", {"amount": 5})), usage_response("paid")]
+        )
+        ex = _executor(llm, (pay, True))
+        history = await _paused(ex, "pay 5")
+
+        result, messages = await ex.run_with_messages(
+            history, decisions={"p1": Approve()}
+        )
+
+        assert result == "paid"
+        assert pay.runs == [({"amount": 5}, "p1")]
+        assert not _result_for(messages, "p1").result.is_error
+
+    async def test_a_denied_call_reaches_the_model_as_a_refusal(self):
+        pay = RecordingTool()
+        llm = FakeLLMProvider(
+            [_calls(("p1", "pay", {"amount": 5})), usage_response("not paid")]
+        )
+        ex = _executor(llm, (pay, True))
+        history = await _paused(ex, "pay 5")
+
+        result, messages = await ex.run_with_messages(
+            history, decisions={"p1": Deny(reason="over budget")}
+        )
+
+        assert result == "not paid"
+        assert pay.runs == []
+        refusal = _result_for(messages, "p1")
+        assert refusal.result.is_error
+        assert "denied" in refusal.result.content
+        assert "over budget" in refusal.result.content
+        assert not is_tool_validation_error(refusal)
+        assert len(llm.calls) == 2
+
+    async def test_a_denial_without_reason_still_names_the_denial(self):
+        llm = FakeLLMProvider(
+            [_calls(("p1", "pay", {"amount": 5})), usage_response("ok")]
+        )
+        ex = _executor(llm, (RecordingTool(), True))
+        history = await _paused(ex, "pay 5")
+
+        _, messages = await ex.run_with_messages(history, decisions={"p1": Deny()})
+
+        assert "denied" in _result_for(messages, "p1").result.content
+
+    async def test_mixed_decisions_keep_the_call_order(self):
+        pay = RecordingTool()
+        llm = FakeLLMProvider(
+            [
+                _calls(
+                    ("l1", "lookup", {"amount": 1}),
+                    ("p1", "pay", {"amount": 5}),
+                    ("p2", "pay", {"amount": 6}),
+                ),
+                usage_response("half paid"),
+            ]
+        )
+        ex = _executor(llm, (RecordingTool("lookup"), False), (pay, True))
+        history = await _paused(ex, "go")
+
+        _, messages = await ex.run_with_messages(
+            history, decisions={"p2": Approve(), "p1": Deny()}
+        )
+
+        assert [args for args, _ in pay.runs] == [{"amount": 6}]
+        ids = [m.result.tool_call_id for m in messages if isinstance(m, ToolMessage)]
+        assert ids == ["l1", "p1", "p2"]
+
+    async def test_run_in_place_appends_the_decided_results(self):
+        llm = FakeLLMProvider(
+            [_calls(("p1", "pay", {"amount": 5})), usage_response("paid")]
+        )
+        ex = _executor(llm, (RecordingTool(), True))
+        messages = await _paused(ex, "pay 5")
+
+        assert await ex.run_in_place(messages, decisions={"p1": Approve()}) == "paid"
+        assert isinstance(messages[-1], AssistantMessage)
+        assert _result_for(messages, "p1").result.tool_call_id == "p1"
+
+    async def test_an_approved_call_that_asks_again_pauses_again(self):
+        pay = RecordingTool()
+        llm = FakeLLMProvider(
+            [_calls(("p1", "pay", {"amount": 5})), _calls(("p2", "pay", {"amount": 7}))]
+        )
+        ex = _executor(llm, (pay, True))
+        history = await _paused(ex, "pay twice")
+
+        with pytest.raises(ToolApprovalRequired) as caught:
+            await ex.run_with_messages(history, decisions={"p1": Approve()})
+
+        assert [c.id for c in caught.value.pending] == ["p2"]
+        assert len(pay.runs) == 1
+
+
+class TestInvalidDecisions:
+    @pytest.mark.parametrize(
+        "decisions",
+        [
+            {"p1": Approve(), "p9": Approve()},
+            {},
+            {"p9": Deny()},
+        ],
+        ids=["extra id", "missing id", "wrong id"],
+    )
+    async def test_decisions_must_match_the_pending_calls(self, decisions):
+        pay = RecordingTool()
+        llm = FakeLLMProvider([_calls(("p1", "pay", {"amount": 5}))])
+        ex = _executor(llm, (pay, True))
+        history = await _paused(ex, "pay 5")
+
+        with pytest.raises(InvalidApprovalDecisions) as caught:
+            await ex.run_with_messages(history, decisions=decisions)
+
+        assert isinstance(caught.value, AgentError)
+        assert caught.value.code == "agent_invalid_approval_decisions"
+        assert pay.runs == []
+        assert len(llm.calls) == 1
+
+    @pytest.mark.parametrize(
+        "history",
+        [
+            [],
+            [UserMessage(content="hi")],
+            [
+                AssistantMessage(
+                    tool_calls=[ToolCall(id="p1", name="pay", arguments={})]
+                ),
+                ToolMessage(
+                    result=ToolResult(tool_call_id="p1", name="pay", content="done")
+                ),
+            ],
+        ],
+        ids=["empty", "user message last", "every call answered"],
+    )
+    async def test_decisions_with_nothing_pending_are_refused(self, history):
+        llm = FakeLLMProvider([])
+        pay = RecordingTool()
+        ex = _executor(llm, (pay, True))
+
+        with pytest.raises(InvalidApprovalDecisions):
+            await ex.run_with_messages(history, decisions={"p1": Approve()})
+
+        assert llm.calls == []
+        assert pay.runs == []
+
+    async def test_pending_calls_without_decisions_are_refused(self):
+        pay = RecordingTool()
+        llm = FakeLLMProvider([_calls(("p1", "pay", {"amount": 5}))])
+        ex = _executor(llm, (pay, True))
+        history = await _paused(ex, "pay 5")
+
+        with pytest.raises(InvalidApprovalDecisions):
+            await ex.run_with_messages(history)
+
+        assert pay.runs == []
+        assert len(llm.calls) == 1
+
+    async def test_run_in_place_leaves_the_history_untouched(self):
+        llm = FakeLLMProvider([_calls(("p1", "pay", {"amount": 5}))])
+        ex = _executor(llm, (RecordingTool(), True))
+        messages = await _paused(ex, "pay 5")
+        before = list(messages)
+
+        with pytest.raises(InvalidApprovalDecisions):
+            await ex.run_in_place(messages, decisions={})
+
+        assert messages == before
+
+
+class TestResumeAccounting:
+    async def test_a_resumed_run_is_a_new_agent_run(self, recorded_spans):
+        llm = FakeLLMProvider(
+            [_calls(("p1", "pay", {"amount": 5})), usage_response("paid")]
+        )
+        ex = _executor(llm, (RecordingTool(), True))
+        history = await _paused(ex, "pay 5")
+
+        await ex.run_with_messages(history, decisions={"p1": Approve()})
+
+        runs = [
+            s for s in recorded_spans.get_finished_spans() if s.name == "invoke_agent"
+        ]
+        assert [s.attributes["agent.exit_reason"] for s in runs] == [
+            "approval_required",
+            "stop",
+        ]
+        assert runs[1].attributes["agent.tool_calls_executed"] == 1
+
+    async def test_a_denied_call_is_traced_as_a_failed_tool_call(self, recorded_spans):
+        llm = FakeLLMProvider(
+            [_calls(("p1", "pay", {"amount": 5})), usage_response("ok")]
+        )
+        ex = _executor(llm, (RecordingTool(), True))
+        history = await _paused(ex, "pay 5")
+
+        await ex.run_with_messages(history, decisions={"p1": Deny()})
+
+        (span,) = [
+            s for s in recorded_spans.get_finished_spans() if s.name == "execute_tool"
+        ]
+        assert span.attributes["tool.call.id"] == "p1"
+        assert span.attributes["tool.result.is_error"] is True
+
+    async def test_an_approved_call_counts_against_the_resumed_runs_limit(self):
+        pay = RecordingTool()
+        llm = FakeLLMProvider([_calls(("p1", "pay", {"amount": 5}))])
+        ex = _executor(llm, (pay, True), usage_limits=UsageLimits(tool_calls_limit=0))
+        history = await _paused(ex, "pay 5")
+
+        with pytest.raises(UsageLimitExceeded):
+            await ex.run_with_messages(history, decisions={"p1": Approve()})
+
+        assert pay.runs == []
+
+    async def test_max_iterations_restart_on_each_resume(self):
+        # Accepted cost: the run-scope budget starts again after a pause.
+        pay = RecordingTool()
+        llm = FakeLLMProvider(
+            [_calls(("p1", "pay", {"amount": 5})), _calls(("p2", "pay", {"amount": 6}))]
+        )
+        registry = ToolRegistry()
+        registry.register(pay, requires_approval=True)
+        ex = AgentExecutor(
+            Agent(name="payer", llm=llm, tool_registry=registry), max_iterations=1
+        )
+        history = await _paused(ex, "pay")
+
+        with pytest.raises(ToolApprovalRequired):
+            await ex.run_with_messages(history, decisions={"p1": Approve()})
+
+        assert len(llm.calls) == 2
 
 
 class TestStreamingPause:

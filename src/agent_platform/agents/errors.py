@@ -11,6 +11,7 @@ __all__ = [
     "AgentRecoveryExhausted",
     "AgentGuardrailError",
     "ToolApprovalRequired",
+    "InvalidApprovalDecisions",
     "ConversationSaveError",
 ]
 
@@ -73,6 +74,15 @@ class ToolApprovalRequired(AgentError):
         super().__init__(message, code="agent_tool_approval_required")
         self.pending = pending
         self.messages = messages
+
+
+class InvalidApprovalDecisions(AgentError):
+    """Raised when decisions don't match the history's Pending Tool Calls
+    exactly: an extra or missing id, decisions with nothing pending, or
+    pending calls without decisions. Nothing runs."""
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(message, code="agent_invalid_approval_decisions")
 
 
 class ConversationSaveError(AgentError):

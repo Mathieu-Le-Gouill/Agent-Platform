@@ -18,7 +18,9 @@ class ToolCallContext:
     unchanged, the retried call keeps the failed call's key (a call that
     succeeded is not run again, and a changed or new call gets its own id; when
     the failed call's id is the own id of another call in the retry, the
-    retried call gets its own id too, so no two calls share a key).
+    retried call gets its own id too, so no two calls share a key). A call
+    approved after a pause runs under its own id, even when it came out of a
+    corrective retry: that mapping is not kept in the history.
     Under a workflow `tool_node` it is built from the run, node and step, so a
     resumed run keeps it; a resumed `agent_node` still gets new keys. A tool with a side effect deduplicates on it.
     """

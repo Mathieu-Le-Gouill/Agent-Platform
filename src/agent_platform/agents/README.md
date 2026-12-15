@@ -21,7 +21,7 @@ Each tool lives in its own `tools/<name>/tool.py`, one directory per tool, match
 | Component | File | What It Does |
 |---|---|---|
 | `Tool` Protocol | `tools/base.py` | `name`, `description`, `input_schema: type[BaseModel]`, `output_schema`, `async run(**kwargs) -> Any`; validates at subclass definition time |
-| `ToolRegistry` | `tools/registry.py` | Register/get/remove/iterate; `register(tool, *, timeout=None, max_concurrency=None, requires_approval=False)` optionally guards a tool with a per-call timeout (`run()` only, raises `ToolTimeoutError`) and/or a concurrency cap (`asyncio.Semaphore`, enforced on both `run()` and `astream()`), both opt-in and independent, and can gate its calls behind approval (see Tool Approval); `discover_entry_points(group="agent_platform.tools")` registers every `Tool` an installed package exposes via `importlib.metadata` entry points (a zero-arg factory per entry point); `resolve_call()` validates `call.arguments` against the tool's `input_schema` (raising `ToolCallValidationError`) before dispatching, then calls `tool.run(**call.arguments)` with the original arguments unchanged; a tool that leaves `input_schema` at its `Tool` protocol default (bare `BaseModel`, uninstantiable) opts out of this pre-validation; `call_and_wrap()` returns a `ToolMessage` (captures errors as `is_error=True`); its content is `""` for `None`, a `str` as is, and JSON for anything else (pydantic models dumped, every `bytes` value replaced by `<N bytes>`, `str()` for what JSON cannot encode); `ToolRegistry(max_result_chars=20_000)` cuts longer content and appends a truncation marker, `None` keeps results whole (`workflows/nodes/tool_node.py` does) |
+| `ToolRegistry` | `tools/registry.py` | Register/get/remove/iterate; `register(tool, *, timeout=None, max_concurrency=None, requires_approval=False)` optionally guards a tool with a per-call timeout (`run()` only, raises `ToolTimeoutError`) and/or a concurrency cap (`asyncio.Semaphore`, enforced on both `run()` and `astream()`), both opt-in and independent, and can gate its calls behind approval (see Tool Approval); `discover_entry_points(group="agent_platform.tools")` registers every `Tool` an installed package exposes via `importlib.metadata` entry points (a zero-arg factory per entry point); `resolve_call()` validates `call.arguments` against the tool's `input_schema` (raising `ToolCallValidationError`) before dispatching, then calls `tool.run(**call.arguments)` with the original arguments unchanged; a tool that leaves `input_schema` at its `Tool` protocol default (bare `BaseModel`, uninstantiable) opts out of this pre-validation; `call_and_wrap()` returns a `ToolMessage` (captures errors as `is_error=True`); `refuse(call, reason)` answers a denied call without running it; its content is `""` for `None`, a `str` as is, and JSON for anything else (pydantic models dumped, every `bytes` value replaced by `<N bytes>`, `str()` for what JSON cannot encode); `ToolRegistry(max_result_chars=20_000)` cuts longer content and appends a truncation marker, `None` keeps results whole (`workflows/nodes/tool_node.py` does) |
 | `TranscribeTool` | `tools/transcribe/tool.py` | Wraps the `SpeechToText` component (over `BaseSpeechToText`), audio → transcript |
 | `GenerateImageTool` | `tools/generate_image/tool.py` | Wraps `BaseImageGenerator`, prompt → image |
 | `TranslateTool` | `tools/translate/tool.py` | Wraps `BaseTranslator` |
@@ -56,6 +56,7 @@ AgentError
 ├── AgentRecoveryExhausted (the corrective retry of a tool call or a response schema still failed; code "agent_recovery_exhausted"; `last_message` holds the invalid answer. Not a `core.errors.RecoveryExhausted`, so the executor's own `except RecoveryExhausted` never catches it)
 ├── AgentGuardrailError    (raised by a concrete Guardrail, e.g. OutputNotEmptyGuardrail)
 ├── ToolApprovalRequired   (the run paused on tool calls that need approval; code "agent_tool_approval_required"; `pending` holds the held-back calls, `messages` the history at the pause; see Tool Approval)
+├── InvalidApprovalDecisions (decisions passed to resume don't match the Pending Tool Calls exactly; code "agent_invalid_approval_decisions"; nothing runs)
 └── ConversationSaveError  (a ConversationAgent turn succeeded but its checkpointer save failed; code "conversation_save_failed"; `answer` holds the turn's reply, kept out of `context`; chained `from` the save error)
 ```
 
@@ -150,6 +151,16 @@ When the model asks for a gated call, the executor (`run`, `run_with_messages`, 
 - raises `ToolApprovalRequired` with `pending` (the held-back `ToolCall`s: id, name, arguments) and `messages` (the history at the pause, ending with the model's request and the results of the ungated calls). `run_streaming` yields the kept attempt's events first, then raises from the iterator.
 
 The history is the whole paused state: nothing else is stored. Only the calls that ran count against a `tool_calls_limit`. The `invoke_agent` span records exit reason `approval_required`, with the held-back calls counted as requested but not executed.
+
+### Resuming with decisions
+
+`run_with_messages(history, decisions=...)` / `run_in_place(history, decisions=...)` resume a paused run. `decisions` maps each Pending Tool Call id to `Approve()` or `Deny(reason=None)` (frozen Pydantic models in `tools/approval.py`, exported from `agents` and `agents.tools`). Before anything runs, the keys must equal the ids of the calls the history's last request left without a result; an extra or missing id, decisions with nothing pending, or pending calls with no `decisions` raise `InvalidApprovalDecisions`, and neither the model nor a tool is called. Then:
+
+- approved calls run through the registry as usual (validation, timeout, concurrency, `execute_tool` span), concurrently, under their own call id as idempotency key;
+- each denied call gets `ToolRegistry.refuse(call, reason)`: an error `ToolMessage` "Tool call '<name>' was denied[: <reason>]", traced as a failed `execute_tool` span, never a validation error, so no corrective retry;
+- the results are appended in the order of the model's request, and the loop goes on with the next model call (which may pause again).
+
+A resumed run is a new run with its own `invoke_agent` span (approved calls count as executed there). Accepted costs: its `max_iterations` and run-scope `usage_limits` start from zero, while conversation-scope limits and budgets keep counting; and a call that came out of a corrective retry runs under its own id, not the earlier failed call's key, since the retry's key mapping is not part of the history (the paused call never ran, so this cannot duplicate work). Resuming `run_streaming` is not supported yet.
 
 ## Adding a New Tool
 

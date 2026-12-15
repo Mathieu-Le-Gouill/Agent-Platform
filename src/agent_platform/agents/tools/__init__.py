@@ -1,3 +1,4 @@
+from agent_platform.agents.tools.approval import ApprovalDecision, Approve, Deny
 from agent_platform.agents.tools.base import Tool, ToolError, ToolStreamChunk
 from agent_platform.agents.tools.call_context import (
     ToolCallContext,
@@ -33,6 +34,9 @@ from agent_platform.agents.tools.translate.tool import TranslateInput, Translate
 from agent_platform.agents.tools.web_search.tool import WebSearchInput, WebSearchTool
 
 __all__ = [
+    "Approve",
+    "Deny",
+    "ApprovalDecision",
     "Tool",
     "ToolError",
     "ToolStreamChunk",

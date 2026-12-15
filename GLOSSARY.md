@@ -114,6 +114,10 @@ _Avoid_: Function call, invocation
 A Tool Call held for an approval decision before it runs; the Agent's run stops until the caller approves or denies it, and a denied call is answered to the model as a refusal.
 _Avoid_: Deferred call, interrupt, paused call
 
+**Approval Decision**:
+The caller's Approve or Deny (with an optional reason) for one Pending Tool Call, keyed by its call id; a run resumes only with one decision per Pending Tool Call.
+_Avoid_: Verdict, answer, confirmation
+
 **Web Search Result**:
 One dated hit from a web search: url, title, snippet, the publication time when the source states it, and when it was retrieved.
 _Avoid_: Hit, page, document (Document is a different term)

@@ -224,6 +224,21 @@ class ToolRegistry:
             metadata=metadata,
         )
 
+    def refuse(self, call: ToolCall, reason: str | None = None) -> ToolMessage:
+        """Answer `call` with a denial instead of running it, traced as a
+        failed tool call. Not a validation error, so no corrective retry."""
+        content = f"Tool call '{call.name}' was denied"
+        if reason:
+            content += f": {reason}"
+        with observe(self._observation(call)) as run:
+            run.result = content
+            run.is_error = True
+        return ToolMessage(
+            result=ToolResult(
+                tool_call_id=call.id, name=call.name, content=content, is_error=True
+            )
+        )
+
     async def call_and_stream(self, call: ToolCall) -> AsyncIterator[ToolStreamChunk]:
         tool = self.get(call.name)
 
