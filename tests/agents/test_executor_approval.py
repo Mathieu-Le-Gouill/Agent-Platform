@@ -12,6 +12,7 @@ from agent_platform.agents import (
 from agent_platform.agents.agent import Agent
 from agent_platform.agents.executor import AgentExecutor
 from agent_platform.agents.tools import Approve, Deny
+from agent_platform.agents.tools.base import ToolStreamChunk
 from agent_platform.agents.tools.registry import ToolRegistry, is_tool_validation_error
 from agent_platform.core.schemas.message import (
     AssistantMessage,
@@ -506,3 +507,151 @@ class TestStreamingPause:
             await _drain(ex, "pay 5")
 
         assert pay.runs == []
+
+
+async def _resumed(ex: AgentExecutor, messages: list[Message], decisions: dict) -> list:
+    events = []
+    async for event in ex.resume_streaming(messages, decisions=decisions):
+        events.append(event)
+    return events
+
+
+def _tool_chunks(events: list) -> list[ToolStreamChunk]:
+    return [e for e in events if isinstance(e, ToolStreamChunk)]
+
+
+class TestStreamingResume:
+    async def test_an_approved_call_streams_its_result_then_the_answer(self):
+        pay = RecordingTool()
+        llm = FakeLLMProvider(
+            [_calls(("p1", "pay", {"amount": 5})), usage_response("paid")]
+        )
+        ex = _executor(llm, (pay, True))
+        messages = await _paused(ex, "pay 5")
+
+        events = await _resumed(ex, messages, {"p1": Approve()})
+
+        (chunk,) = _tool_chunks(events)
+        assert (chunk.tool_call_id, chunk.is_final, chunk.is_error) == (
+            "p1",
+            True,
+            False,
+        )
+        assert "".join(e for e in events if isinstance(e, str)) == "paid"
+        assert events.index(chunk) == 0
+        assert pay.runs == [({"amount": 5}, "p1")]
+
+    async def test_the_history_is_completed_in_place(self):
+        llm = FakeLLMProvider(
+            [_calls(("p1", "pay", {"amount": 5})), usage_response("paid")]
+        )
+        ex = _executor(llm, (RecordingTool(), True))
+        messages = await _paused(ex, "pay 5")
+
+        await _resumed(ex, messages, {"p1": Approve()})
+
+        assert _result_for(messages, "p1").result.content == "done"
+        assert isinstance(messages[-1], AssistantMessage)
+        assert messages[-1].text == "paid"
+
+    async def test_a_denied_call_streams_its_refusal(self):
+        pay = RecordingTool()
+        llm = FakeLLMProvider(
+            [_calls(("p1", "pay", {"amount": 5})), usage_response("not paid")]
+        )
+        ex = _executor(llm, (pay, True))
+        messages = await _paused(ex, "pay 5")
+
+        events = await _resumed(ex, messages, {"p1": Deny(reason="over budget")})
+
+        (chunk,) = _tool_chunks(events)
+        assert chunk.is_final and chunk.is_error
+        assert "denied: over budget" in chunk.delta
+        assert pay.runs == []
+        assert _result_for(messages, "p1").result.is_error
+
+    async def test_mixed_decisions_stream_in_the_call_order(self):
+        pay = RecordingTool()
+        llm = FakeLLMProvider(
+            [
+                _calls(("p1", "pay", {"amount": 5}), ("p2", "pay", {"amount": 6})),
+                usage_response("half paid"),
+            ]
+        )
+        ex = _executor(llm, (pay, True))
+        messages = await _paused(ex, "go")
+
+        events = await _resumed(ex, messages, {"p2": Approve(), "p1": Deny()})
+
+        assert [c.tool_call_id for c in _tool_chunks(events)] == ["p1", "p2"]
+        assert [args for args, _ in pay.runs] == [{"amount": 6}]
+        ids = [m.result.tool_call_id for m in messages if isinstance(m, ToolMessage)]
+        assert ids == ["p1", "p2"]
+
+    async def test_an_approved_call_that_asks_again_pauses_again(self):
+        pay = RecordingTool()
+        llm = FakeLLMProvider(
+            [_calls(("p1", "pay", {"amount": 5})), _calls(("p2", "pay", {"amount": 7}))]
+        )
+        ex = _executor(llm, (pay, True))
+        messages = await _paused(ex, "pay twice")
+
+        with pytest.raises(ToolApprovalRequired) as caught:
+            await _resumed(ex, messages, {"p1": Approve()})
+
+        assert [c.id for c in caught.value.pending] == ["p2"]
+        assert len(pay.runs) == 1
+
+    @pytest.mark.parametrize(
+        "decisions", [{}, {"p1": Approve(), "zz": Deny()}], ids=["missing", "extra"]
+    )
+    async def test_bad_decisions_raise_before_the_first_event(self, decisions):
+        pay = RecordingTool()
+        llm = FakeLLMProvider([_calls(("p1", "pay", {"amount": 5}))])
+        ex = _executor(llm, (pay, True))
+        messages = await _paused(ex, "pay 5")
+        before = list(messages)
+        stream = ex.resume_streaming(messages, decisions=decisions)
+
+        with pytest.raises(InvalidApprovalDecisions):
+            await anext(stream)
+
+        assert messages == before
+        assert pay.runs == []
+        assert len(llm.calls) == 1
+
+    async def test_an_approved_call_counts_against_the_resumed_runs_limit(self):
+        pay = RecordingTool()
+        llm = FakeLLMProvider([_calls(("p1", "pay", {"amount": 5}))])
+        ex = _executor(llm, (pay, True), usage_limits=UsageLimits(tool_calls_limit=0))
+        messages = await _paused(ex, "pay 5")
+
+        with pytest.raises(UsageLimitExceeded):
+            await _resumed(ex, messages, {"p1": Approve()})
+
+        assert pay.runs == []
+
+    async def test_a_streamed_resume_is_a_new_agent_run(self, recorded_spans):
+        llm = FakeLLMProvider(
+            [
+                _calls(("p1", "pay", {"amount": 5}), ("p2", "pay", {"amount": 6})),
+                usage_response("half paid"),
+            ]
+        )
+        ex = _executor(llm, (RecordingTool(), True))
+        messages = await _paused(ex, "go")
+
+        await _resumed(ex, messages, {"p1": Approve(), "p2": Deny()})
+
+        spans = recorded_spans.get_finished_spans()
+        runs = [s for s in spans if s.name == "invoke_agent"]
+        assert [s.attributes["agent.exit_reason"] for s in runs] == [
+            "approval_required",
+            "stop",
+        ]
+        assert runs[1].attributes["agent.tool_calls_executed"] == 1
+        tools = [s for s in spans if s.name == "execute_tool"]
+        assert {
+            s.attributes["tool.call.id"]: s.attributes["tool.result.is_error"]
+            for s in tools
+        } == {"p1": False, "p2": True}

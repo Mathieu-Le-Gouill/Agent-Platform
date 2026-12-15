@@ -477,12 +477,89 @@ class AgentExecutor:
     async def run_streaming(
         self, user_input: str, *, conversation_id: str | None = None
     ) -> AsyncIterator[ToolStreamChunk | str]:
-        messages: list[Message] = [UserMessage(content=user_input)]
+        async for event in self._stream(
+            [UserMessage(content=user_input)], conversation_id=conversation_id
+        ):
+            yield event
+
+    async def resume_streaming(
+        self,
+        messages: list[Message],
+        *,
+        decisions: Mapping[str, ApprovalDecision],
+        conversation_id: str | None = None,
+    ) -> AsyncIterator[ToolStreamChunk | str]:
+        """Stream the resumption of a run paused by `ToolApprovalRequired`.
+
+        `messages` is the paused history and is completed in place, as
+        `run_in_place` does with the same `decisions`. Each decided call
+        yields its final `ToolStreamChunk` first, a denial as an error
+        chunk, then the loop streams on. Decisions that do not cover
+        exactly the Pending Tool Calls raise `InvalidApprovalDecisions`
+        before the first event, with `messages` untouched.
+        """
+        async for event in self._stream(
+            messages, conversation_id=conversation_id, decisions=decisions
+        ):
+            yield event
+
+    async def _stream_decisions(
+        self,
+        pending: list[ToolCall],
+        decisions: Mapping[str, ApprovalDecision],
+        messages: list[Message],
+        sink: list[ToolStreamChunk | str],
+        trace: _LoopTrace,
+    ) -> None:
+        """Streaming `_apply_decisions`: each call in the model's order, its
+        events collected in `sink`."""
+        registry = self._agent.tool_registry
+        approved = 0
+        for call in pending:
+            decision = decisions[call.id]
+            if isinstance(decision, Deny):
+                refusal = registry.refuse(call, decision.reason)
+                messages.append(refusal)
+                sink.append(
+                    ToolStreamChunk(
+                        tool_call_id=call.id,
+                        delta=refusal.result.content,
+                        is_final=True,
+                        is_error=True,
+                    )
+                )
+                continue
+            approved += 1
+            async for event in self._agent.act_stream(
+                AssistantMessage(tool_calls=[call])
+            ):
+                if isinstance(event, ToolMessage):
+                    messages.append(event)
+                else:
+                    sink.append(event)
+        trace.record_decided(approved)
+
+    async def _stream(
+        self,
+        messages: list[Message],
+        *,
+        conversation_id: str | None,
+        decisions: Mapping[str, ApprovalDecision] | None = None,
+    ) -> AsyncIterator[ToolStreamChunk | str]:
+        pending = _decided_pending_calls(messages, decisions)
         tally = self._run_tally()
 
         with _traced_loop(
             self._agent.name, conversation_id, self._max_iterations
         ) as trace:
+            if decisions is not None:
+                decided: list[ToolStreamChunk | str] = []
+                with _tracking(tally):
+                    await self._stream_decisions(
+                        pending, decisions, messages, decided, trace
+                    )
+                for event in decided:
+                    yield event
             for _ in range(self._max_iterations):
                 # Each attempt fills its own buffer, so only the attempt kept
                 # after the corrective retry reaches the client.

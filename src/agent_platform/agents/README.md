@@ -117,7 +117,7 @@ ToolError
   A model the estimator has no price for emits nothing, and
   `Agent.estimated_cost` is then `None`.
 
-  `AgentExecutor.run`/`run_with_messages`/`run_streaming` take an optional
+  `AgentExecutor.run`/`run_with_messages`/`run_in_place`/`run_streaming`/`resume_streaming` take an optional
   `conversation_id` and set it on the `AgentRun` observation;
   `ConversationAgent.chat()` and both API chat routes always pass one, so a
   session's spans correlate without an external join.
@@ -160,7 +160,9 @@ The history is the whole paused state: nothing else is stored. Only the calls th
 - each denied call gets `ToolRegistry.refuse(call, reason)`: an error `ToolMessage` "Tool call '<name>' was denied[: <reason>]", traced as a failed `execute_tool` span, never a validation error, so no corrective retry;
 - the results are appended in the order of the model's request, and the loop goes on with the next model call (which may pause again).
 
-A resumed run is a new run with its own `invoke_agent` span (approved calls count as executed there). Accepted costs: its `max_iterations` and run-scope `usage_limits` start from zero, while conversation-scope limits and budgets keep counting; and a call that came out of a corrective retry runs under its own id, not the earlier failed call's key, since the retry's key mapping is not part of the history (the paused call never ran, so this cannot duplicate work). Resuming `run_streaming` is not supported yet.
+A resumed run is a new run with its own `invoke_agent` span (approved calls count as executed there). Accepted costs: its `max_iterations` and run-scope `usage_limits` start from zero, while conversation-scope limits and budgets keep counting; and a call that came out of a corrective retry runs under its own id, not the earlier failed call's key, since the retry's key mapping is not part of the history (the paused call never ran, so this cannot duplicate work).
+
+`resume_streaming(history, decisions=...)` is the streaming resume, with the same checks (raised before the first event) and the same rules, except that the decided calls run one after another in the model's order rather than concurrently. It completes `history` in place, like `run_in_place`, and yields each decided call's final `ToolStreamChunk` (a denial as an error chunk) before the loop streams on as `run_streaming` does.
 
 ## Adding a New Tool
 
