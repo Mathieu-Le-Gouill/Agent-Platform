@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
 from agent_platform.agents.conversation import ConversationAgent
-from agent_platform.agents.errors import AgentThinkError
+from agent_platform.agents.errors import AgentThinkError, ToolApprovalRequired
 from agent_platform.agents.tools.base import Tool
 from agent_platform.agents.tools.registry import ToolRegistry
 from agent_platform.api.app import create_app, main
@@ -411,6 +411,22 @@ class TestChatErrors:
 
     def test_a_platform_error_without_a_known_code_is_an_internal_error(self, mocker):
         _failing_chat(mocker, MissingCredentialError(_VENDOR_TEXT))
+
+        with TestClient(_make_app(mocker, _recording_llm())) as client:
+            response = client.post(
+                "/chat", json={"message": "hi"}, headers=_auth(KEY_A)
+            )
+
+        assert response.status_code == 500
+        assert response.json()["error"] == "internal_error"
+        assert _VENDOR_TEXT not in response.text
+
+    def test_an_approval_pause_is_an_internal_error_until_tools_can_be_gated(
+        self, mocker
+    ):
+        _failing_chat(
+            mocker, ToolApprovalRequired(_VENDOR_TEXT, pending=[], messages=[])
+        )
 
         with TestClient(_make_app(mocker, _recording_llm())) as client:
             response = client.post(

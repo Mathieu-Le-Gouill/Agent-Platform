@@ -172,6 +172,14 @@ When a `ConversationAgent.chat()` turn pauses, the history keeps the unanswered 
 - `ConversationAgent.resume(...)` reloads a paused record as is, so a new process can call `continue_turn`.
 - `chat()` while calls are pending denies each one first (`ToolRegistry.refuse`, reason "the user sent a new message instead", traced as a failed `execute_tool` span outside any `invoke_agent` span), then handles the new message in the same turn.
 
+### Above the agent
+
+`ToolApprovalRequired` crosses every layer unchanged, like `UsageLimitExceeded` (`AGENTS.md` §4):
+
+- **Workflows**: a paused `agent_node` fails its Node like any error: the after-failure Checkpoint names that Node and the error propagates. `resume` runs the Node again from its saved state, so the model asks again and the run pauses again; the gated tool never runs. Pausing and resuming a Node with decisions is not supported yet.
+- **Evals**: `EvalRunner` records a paused case as failed, error "paused for approval of tool call(s) <names>; an eval case cannot approve them", and the run goes on.
+- **API**: `/chat` and `/chat/stream` answer a pause as 500 `internal_error` (the code is not in `api/errors.py`). No settings key gates a tool yet, so `build_agent()` cannot produce a pause; approval endpoints come with that key.
+
 ## Adding a New Tool
 
 1. Create `agents/tools/<name>/tool.py`

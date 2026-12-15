@@ -174,6 +174,11 @@ a version change is deliberate: `uv lock --upgrade-package <name>` (or
   it while the stream's own error or close is already in flight, and
   `Agent._checked_limited_reply` logs a second limit an output guardrail
   hits while checking the reply that crossed the first, which is re-raised.
+- **A second one:** `agents/errors.py::ToolApprovalRequired` (a run paused
+  on tool calls that need approval) crosses every layer above `agents/`
+  unchanged, under the same rule: a broad handler that can see it
+  re-raises it. One handler stops it: `EvalRunner` records a paused case
+  as failed, since no one can approve inside an eval run.
 - New error cases extend the existing local hierarchy for that layer
   (`core/errors.py`, `agents/errors.py`, `agents/tools/errors.py`) rather
   than introducing a new exception type or raising bare/generic exceptions.
