@@ -1,11 +1,12 @@
 """The executor's corrective retry: recovering from invalid tool calls,
-reusing the calls that already succeeded, and keeping idempotency keys."""
+reusing the calls that already succeeded, keeping idempotency keys, and
+running before a pause for approval."""
 
 import pytest
 from pydantic import BaseModel
 
 from agent_platform.agents.agent import Agent
-from agent_platform.agents.errors import AgentRecoveryExhausted
+from agent_platform.agents.errors import AgentRecoveryExhausted, ToolApprovalRequired
 from agent_platform.agents.executor import AgentExecutor
 from agent_platform.agents.tools import ToolCallValidationError, current_tool_call
 from agent_platform.agents.tools.base import Tool, ToolStreamChunk
@@ -15,13 +16,24 @@ from agent_platform.core.interfaces.llm.response import (
     StreamChunk,
     ToolCallDelta,
 )
-from agent_platform.core.schemas.message import UserMessage
+from agent_platform.core.schemas.message import (
+    AssistantMessage,
+    Message,
+    ToolMessage,
+    UserMessage,
+)
 from tests.helpers import (
     make_fake_llm_response,
     make_text_stream_chunks,
     make_tool_call_stream_chunks,
 )
-from tests.helpers.agents import Answer, StrictWeatherTool, invoke_agent_span
+from tests.helpers.agents import (
+    Answer,
+    RecordingTool,
+    StrictWeatherTool,
+    invoke_agent_span,
+)
+from tests.helpers.llm import FakeLLMProvider, usage_response
 
 
 class TestExecutorToolCallRecovery:
@@ -715,3 +727,79 @@ class TestExecutorCorrectiveRetryKeys:
         await ex.run("go")
 
         assert keyed.keys == ["a1", "c1"]
+
+
+def _gated_executor(
+    llm: FakeLLMProvider,
+) -> tuple[AgentExecutor, RecordingTool, RecordingTool]:
+    lookup, pay = RecordingTool("lookup"), RecordingTool()
+    registry = ToolRegistry()
+    registry.register(lookup)
+    registry.register(pay, requires_approval=True)
+    return AgentExecutor(Agent(name="a", llm=llm, tool_registry=registry)), lookup, pay
+
+
+_INVALID_LOOKUP_AND_GATED_PAY = usage_response(
+    tool_calls=[("bad", "lookup", {"amount": "x"}), ("p1", "pay", {"amount": 5})]
+)
+_RETRIED_REPLY = usage_response(
+    tool_calls=[("l2", "lookup", {"amount": 1}), ("p2", "pay", {"amount": 6})]
+)
+
+
+class TestCorrectiveRetryBeforeThePause:
+    async def test_the_retry_replaces_the_attempt_before_the_pause(self):
+        llm = FakeLLMProvider([_INVALID_LOOKUP_AND_GATED_PAY, _RETRIED_REPLY])
+        ex, lookup, pay = _gated_executor(llm)
+
+        with pytest.raises(ToolApprovalRequired) as caught:
+            await ex.run("go")
+
+        assert [c.id for c in caught.value.pending] == ["p2"]
+        assert [args for args, _ in lookup.runs] == [{"amount": 1}]
+        assert pay.runs == []
+        assert len(llm.calls) == 2
+
+    async def test_a_discarded_attempts_gated_call_is_never_surfaced(self):
+        llm = FakeLLMProvider([_INVALID_LOOKUP_AND_GATED_PAY, _RETRIED_REPLY])
+        ex, _, _ = _gated_executor(llm)
+
+        with pytest.raises(ToolApprovalRequired) as caught:
+            await ex.run("go")
+
+        assert "p1" not in {c.id for c in caught.value.pending}
+        # The discarded request stays in the history with its calls (the
+        # model sees what it is correcting), but it is not the last request.
+        last = caught.value.messages[-2]
+        assert isinstance(last, AssistantMessage)
+        assert [c.id for c in last.tool_calls] == ["l2", "p2"]
+        assert _result_ids(caught.value.messages) == ["bad", "l2"]
+
+    async def test_exhausted_recovery_raises_without_a_pause(self):
+        llm = FakeLLMProvider(
+            [_INVALID_LOOKUP_AND_GATED_PAY, _INVALID_LOOKUP_AND_GATED_PAY]
+        )
+        ex, lookup, pay = _gated_executor(llm)
+
+        with pytest.raises(AgentRecoveryExhausted):
+            await ex.run("go")
+
+        assert lookup.runs == []
+        assert pay.runs == []
+
+    async def test_a_streamed_retry_replaces_the_attempt_before_the_pause(self):
+        llm = FakeLLMProvider([_INVALID_LOOKUP_AND_GATED_PAY, _RETRIED_REPLY])
+        ex, lookup, pay = _gated_executor(llm)
+        events: list = []
+
+        with pytest.raises(ToolApprovalRequired) as caught:
+            async for event in ex.run_streaming("go"):
+                events.append(event)
+
+        assert [c.id for c in caught.value.pending] == ["p2"]
+        assert [e.tool_call_id for e in events if not isinstance(e, str)] == ["l2"]
+        assert pay.runs == []
+
+
+def _result_ids(messages: list[Message]) -> list[str]:
+    return [m.result.tool_call_id for m in messages if isinstance(m, ToolMessage)]
