@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from importlib.metadata import entry_points
 from typing import Any
 
@@ -35,6 +35,9 @@ logger = logging.getLogger(__name__)
 
 TOOL_CALL_VALIDATION_ERROR_KEY = "tool_call_validation_error"
 
+# Decides, from one call to a gated tool, whether that call needs approval.
+ApprovalRule = Callable[[ToolCall], bool]
+
 
 def is_tool_validation_error(message: ToolMessage) -> bool:
     return (
@@ -53,6 +56,7 @@ class ToolRegistry:
         self._tools = {}
         self._timeouts: dict[str, float] = {}
         self._semaphores: dict[str, asyncio.Semaphore] = {}
+        self._approval_rules: dict[str, ApprovalRule] = {}
 
     def register(
         self,
@@ -60,11 +64,16 @@ class ToolRegistry:
         *,
         timeout: float | None = None,
         max_concurrency: int | None = None,
+        requires_approval: bool | ApprovalRule = False,
     ) -> None:
         """Register `tool`, optionally guarding it with a per-call `timeout`
         (seconds, enforced on `run()` only, see `resolve_call`) and/or a
         `max_concurrency` cap on simultaneous in-flight calls (enforced on both
         `run()` and `astream()`), both opt-in and independent of one another.
+
+        `requires_approval` gates the tool's calls behind a decision, see
+        `needs_approval`: `True` gates every call, a rule gates the calls it
+        returns `True` for.
         """
         if tool.name in self._tools:
             raise ToolRegistrationError(f"Tool '{tool.name}' is already registered")
@@ -73,6 +82,27 @@ class ToolRegistry:
             self._timeouts[tool.name] = timeout
         if max_concurrency is not None:
             self._semaphores[tool.name] = asyncio.Semaphore(max_concurrency)
+        if requires_approval is True:
+            self._approval_rules[tool.name] = _always
+        elif callable(requires_approval):
+            self._approval_rules[tool.name] = requires_approval
+
+    def needs_approval(self, call: ToolCall) -> bool:
+        """Whether `call` must wait for a decision before it runs.
+
+        A call that would fail anyway without running the tool, because the
+        tool is unknown or the arguments are invalid, is never gated: it fails
+        as it always has, which lets the corrective retry fix it, and a rule
+        only ever sees valid arguments.
+        """
+        rule = self._approval_rules.get(call.name)
+        if rule is None:
+            return False
+        try:
+            self._validate_arguments(self._tools[call.name], call)
+        except ToolCallValidationError:
+            return False
+        return rule(call)
 
     def discover_entry_points(
         self, *, group: str = "agent_platform.tools"
@@ -108,6 +138,7 @@ class ToolRegistry:
         del self._tools[name]
         self._timeouts.pop(name, None)
         self._semaphores.pop(name, None)
+        self._approval_rules.pop(name, None)
 
     async def resolve_call(self, call: ToolCall) -> Any:
         tool = self.get(call.name)
@@ -286,6 +317,10 @@ def _serialize_result(raw: Any, max_chars: int | None) -> str:
             f"{content[:max_chars]}\n[truncated: result was {len(content)} characters]"
         )
     return content
+
+
+def _always(call: ToolCall) -> bool:
+    return True
 
 
 def _call_context(call: ToolCall) -> ToolCallContext:

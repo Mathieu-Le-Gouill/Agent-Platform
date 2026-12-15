@@ -5,6 +5,7 @@ from agent_platform.agents.errors import (
     AgentError,
     AgentMaxIterations,
     AgentThinkError,
+    ToolApprovalRequired,
 )
 from agent_platform.agents.executor import AgentExecutor
 from agent_platform.agents.tools.base import Tool, ToolError
@@ -42,6 +43,7 @@ __all__ = [
     "AgentThinkError",
     "AgentActError",
     "AgentMaxIterations",
+    "ToolApprovalRequired",
     "Tool",
     "ToolError",
     "ToolNotFoundError",

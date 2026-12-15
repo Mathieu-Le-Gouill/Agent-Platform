@@ -5,7 +5,11 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import contextmanager
 
 from agent_platform.agents.agent import Agent
-from agent_platform.agents.errors import AgentMaxIterations, AgentRecoveryExhausted
+from agent_platform.agents.errors import (
+    AgentMaxIterations,
+    AgentRecoveryExhausted,
+    ToolApprovalRequired,
+)
 from agent_platform.agents.tools.base import ToolStreamChunk
 from agent_platform.agents.tools.call_context import bind_idempotency_keys
 from agent_platform.agents.tools.registry import is_tool_validation_error
@@ -31,10 +35,12 @@ from agent_platform.core.usage import (
 _ThinkActResult = tuple[AssistantMessage, list[ToolMessage]]
 
 # How a loop stopped: on the model's own final answer, because recovery from
-# an invalid tool call failed, or because it ran out of iterations.
+# an invalid tool call failed, because it ran out of iterations, or paused on
+# tool calls that need approval.
 EXIT_STOP = "stop"
 EXIT_RECOVERY_EXHAUSTED = "recovery_exhausted"
 EXIT_MAX_ITERATIONS = "max_iterations"
+EXIT_APPROVAL_REQUIRED = "approval_required"
 
 
 class _PreviousAttempt:
@@ -219,10 +225,54 @@ class AgentExecutor:
         messages.append(assistant_msg)
         if not assistant_msg.tool_calls:
             return assistant_msg, []
-        tool_messages = await self._act(assistant_msg, previous)
+        runnable = self._without_gated_calls(assistant_msg)
+        tool_messages = (
+            await self._act(runnable, previous) if runnable.tool_calls else []
+        )
         messages.extend(tool_messages)
-        previous.remember(assistant_msg, tool_messages)
+        previous.remember(runnable, tool_messages)
         return assistant_msg, tool_messages
+
+    def _without_gated_calls(self, assistant_msg: AssistantMessage) -> AssistantMessage:
+        """Return `assistant_msg` with only the calls that need no approval.
+
+        Every call is checked before any runs, so a failing approval rule
+        stops the turn with nothing run.
+        """
+        registry = self._agent.tool_registry
+        gated = [registry.needs_approval(call) for call in assistant_msg.tool_calls]
+        if not any(gated):
+            return assistant_msg
+        return assistant_msg.model_copy(
+            update={
+                "tool_calls": [
+                    call
+                    for call, is_gated in zip(assistant_msg.tool_calls, gated)
+                    if not is_gated
+                ]
+            }
+        )
+
+    def _pause_if_pending(
+        self,
+        assistant_msg: AssistantMessage,
+        tool_messages: list[ToolMessage],
+        messages: list[Message],
+        trace: _LoopTrace,
+    ) -> None:
+        """Raise `ToolApprovalRequired` when calls of the kept attempt were
+        held back for approval."""
+        answered = {message.result.tool_call_id for message in tool_messages}
+        pending = [call for call in assistant_msg.tool_calls if call.id not in answered]
+        if not pending:
+            return
+        trace.finish(EXIT_APPROVAL_REQUIRED)
+        raise ToolApprovalRequired(
+            f"Agent '{self._agent.name}' is waiting for approval of "
+            f"{len(pending)} tool call(s)",
+            pending=pending,
+            messages=list(messages),
+        )
 
     async def _act(
         self, assistant_msg: AssistantMessage, previous: _PreviousAttempt
@@ -307,12 +357,13 @@ class AgentExecutor:
             for _ in range(self._max_iterations):
                 trace.start_iteration()
                 previous = _PreviousAttempt()
-                assistant_msg, _ = await self._run_turn(
+                assistant_msg, tool_messages = await self._run_turn(
                     lambda: self._think_and_act(messages, previous), messages, trace
                 )
                 if not assistant_msg.tool_calls:
                     trace.finish(EXIT_STOP)
                     return assistant_msg.text, messages
+                self._pause_if_pending(assistant_msg, tool_messages, messages, trace)
 
             raise self._out_of_iterations(trace)
 
@@ -330,7 +381,8 @@ class AgentExecutor:
         if not assistant_msg.tool_calls:
             return assistant_msg, []
 
-        reused, pending = previous.split(assistant_msg.tool_calls)
+        runnable = self._without_gated_calls(assistant_msg)
+        reused, pending = previous.split(runnable.tool_calls)
         # The calls below run one `act_stream` each, so the limit is checked
         # for all of them first: either every call runs or none does.
         check_tool_calls(len(pending))
@@ -338,7 +390,7 @@ class AgentExecutor:
         # is never also the own id of another one of them.
         keys = previous.keys_for(pending)
         tool_messages: list[ToolMessage] = []
-        for call, stored in zip(assistant_msg.tool_calls, reused):
+        for call, stored in zip(runnable.tool_calls, reused):
             if stored is not None:
                 sink.append(
                     ToolStreamChunk(
@@ -361,7 +413,7 @@ class AgentExecutor:
                         messages.append(event)
                     else:
                         sink.append(event)
-        previous.remember(assistant_msg, tool_messages)
+        previous.remember(runnable, tool_messages)
         return assistant_msg, tool_messages
 
     async def run_streaming(
@@ -388,13 +440,16 @@ class AgentExecutor:
                 # Bound around the turn only, never across a `yield` to the
                 # caller, so the binding cannot leak into the caller's context.
                 with _tracking(tally):
-                    assistant_msg, _ = await self._run_turn(attempt, messages, trace)
+                    assistant_msg, tool_messages = await self._run_turn(
+                        attempt, messages, trace
+                    )
                 for event in sink:
                     yield event
 
                 if not assistant_msg.tool_calls:
                     trace.finish(EXIT_STOP)
                     return
+                self._pause_if_pending(assistant_msg, tool_messages, messages, trace)
 
             raise self._out_of_iterations(trace)
 

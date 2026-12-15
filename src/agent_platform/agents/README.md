@@ -21,7 +21,7 @@ Each tool lives in its own `tools/<name>/tool.py`, one directory per tool, match
 | Component | File | What It Does |
 |---|---|---|
 | `Tool` Protocol | `tools/base.py` | `name`, `description`, `input_schema: type[BaseModel]`, `output_schema`, `async run(**kwargs) -> Any`; validates at subclass definition time |
-| `ToolRegistry` | `tools/registry.py` | Register/get/remove/iterate; `register(tool, *, timeout=None, max_concurrency=None)` optionally guards a tool with a per-call timeout (`run()` only, raises `ToolTimeoutError`) and/or a concurrency cap (`asyncio.Semaphore`, enforced on both `run()` and `astream()`), both opt-in and independent; `discover_entry_points(group="agent_platform.tools")` registers every `Tool` an installed package exposes via `importlib.metadata` entry points (a zero-arg factory per entry point); `resolve_call()` validates `call.arguments` against the tool's `input_schema` (raising `ToolCallValidationError`) before dispatching, then calls `tool.run(**call.arguments)` with the original arguments unchanged; a tool that leaves `input_schema` at its `Tool` protocol default (bare `BaseModel`, uninstantiable) opts out of this pre-validation; `call_and_wrap()` returns a `ToolMessage` (captures errors as `is_error=True`); its content is `""` for `None`, a `str` as is, and JSON for anything else (pydantic models dumped, every `bytes` value replaced by `<N bytes>`, `str()` for what JSON cannot encode); `ToolRegistry(max_result_chars=20_000)` cuts longer content and appends a truncation marker, `None` keeps results whole (`workflows/nodes/tool_node.py` does) |
+| `ToolRegistry` | `tools/registry.py` | Register/get/remove/iterate; `register(tool, *, timeout=None, max_concurrency=None, requires_approval=False)` optionally guards a tool with a per-call timeout (`run()` only, raises `ToolTimeoutError`) and/or a concurrency cap (`asyncio.Semaphore`, enforced on both `run()` and `astream()`), both opt-in and independent, and can gate its calls behind approval (see Tool Approval); `discover_entry_points(group="agent_platform.tools")` registers every `Tool` an installed package exposes via `importlib.metadata` entry points (a zero-arg factory per entry point); `resolve_call()` validates `call.arguments` against the tool's `input_schema` (raising `ToolCallValidationError`) before dispatching, then calls `tool.run(**call.arguments)` with the original arguments unchanged; a tool that leaves `input_schema` at its `Tool` protocol default (bare `BaseModel`, uninstantiable) opts out of this pre-validation; `call_and_wrap()` returns a `ToolMessage` (captures errors as `is_error=True`); its content is `""` for `None`, a `str` as is, and JSON for anything else (pydantic models dumped, every `bytes` value replaced by `<N bytes>`, `str()` for what JSON cannot encode); `ToolRegistry(max_result_chars=20_000)` cuts longer content and appends a truncation marker, `None` keeps results whole (`workflows/nodes/tool_node.py` does) |
 | `TranscribeTool` | `tools/transcribe/tool.py` | Wraps the `SpeechToText` component (over `BaseSpeechToText`), audio → transcript |
 | `GenerateImageTool` | `tools/generate_image/tool.py` | Wraps `BaseImageGenerator`, prompt → image |
 | `TranslateTool` | `tools/translate/tool.py` | Wraps `BaseTranslator` |
@@ -55,6 +55,7 @@ AgentError
 ├── AgentMaxIterations     (loop exceeded max_iterations; code "agent_max_iterations")
 ├── AgentRecoveryExhausted (the corrective retry of a tool call or a response schema still failed; code "agent_recovery_exhausted"; `last_message` holds the invalid answer. Not a `core.errors.RecoveryExhausted`, so the executor's own `except RecoveryExhausted` never catches it)
 ├── AgentGuardrailError    (raised by a concrete Guardrail, e.g. OutputNotEmptyGuardrail)
+├── ToolApprovalRequired   (the run paused on tool calls that need approval; code "agent_tool_approval_required"; `pending` holds the held-back calls, `messages` the history at the pause; see Tool Approval)
 └── ConversationSaveError  (a ConversationAgent turn succeeded but its checkpointer save failed; code "conversation_save_failed"; `answer` holds the turn's reply, kept out of `context`; chained `from` the save error)
 ```
 
@@ -88,8 +89,8 @@ ToolError
   - `invoke_agent` (`executor.py`) wraps the whole think-act loop. `_LoopTrace`
     collects what makes a loop pathological rather than merely slow:
     `agent.iterations` against `.max_iterations`, the
-    `.exit_reason` (`stop`, `max_iterations`, `recovery_exhausted`, or the
-    exception's type name), whether tool-call recovery fired
+    `.exit_reason` (`stop`, `max_iterations`, `recovery_exhausted`,
+    `approval_required`, or the exception's type name), whether tool-call recovery fired
     (`.recovery_attempted`, notified by `retry_once_on_invalid`'s `on_retry` callback),
     and how many tool calls the model requested versus how many actually ran.
   - `execute_tool` (`tools/registry.py`), a `ToolRun` recording the tool's
@@ -136,6 +137,19 @@ async def run(self, **kwargs: Any) -> Any:
 - Corrective retry: when a malformed tool call triggers the one corrective retry, a retried call with the same name and canonical-JSON arguments as a call that succeeded (`is_error=False`) in the failed attempt reuses that result under its new call id instead of running again. Each stored result is reused at most once; tool messages keep the assistant message's call order; `run_streaming` emits one final chunk for a reused call.
 - Partial history: `AgentExecutor.run_in_place(messages, *, conversation_id=None)` appends the turn's messages to the given list as they happen (`run_with_messages` still works on a copy). When `ConversationAgent.chat` fails, history keeps the completed tool calls and their results, drops a trailing assistant message whose tool calls have no results, saves that history to the checkpointer (a save failure is logged, not raised) and re-raises the original error. On cancellation it only drops the dangling message and re-raises. A caller that resent the same message after a failed `chat` and relied on a clean history now sees the earlier user message and tool results; the next user message follows a tool message.
 - `safe_call`/`safe_stream` set `ToolError.retryable` from a `PlatformError` cause, else `False`.
+
+## Tool Approval
+
+`ToolRegistry.register(tool, *, requires_approval=...)` gates a tool's calls behind a decision: `True` gates every call, a synchronous rule `Callable[[ToolCall], bool]` gates the calls it returns `True` for (a payment above a threshold, say). The gate lives on the registry, next to `timeout`/`max_concurrency`, so one tool can be gated differently per deployment. `needs_approval(call)` answers for one call; a call that would fail without running the tool anyway (unknown tool, invalid arguments) is never gated, so it fails as before and the corrective retry can fix it, and a rule only ever sees valid arguments.
+
+When the model asks for a gated call, the executor (`run`, `run_with_messages`, `run_in_place`, `run_streaming`):
+
+- checks every call of the reply first (a rule that raises stops the turn with nothing run);
+- runs the calls that need no approval, in order, and appends their results;
+- applies the corrective retry as usual: a retried reply replaces the whole attempt, so only the kept attempt can pause;
+- raises `ToolApprovalRequired` with `pending` (the held-back `ToolCall`s: id, name, arguments) and `messages` (the history at the pause, ending with the model's request and the results of the ungated calls). `run_streaming` yields the kept attempt's events first, then raises from the iterator.
+
+The history is the whole paused state: nothing else is stored. Only the calls that ran count against a `tool_calls_limit`. The `invoke_agent` span records exit reason `approval_required`, with the held-back calls counted as requested but not executed.
 
 ## Adding a New Tool
 

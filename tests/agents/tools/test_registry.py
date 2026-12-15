@@ -19,6 +19,7 @@ from agent_platform.agents.tools.errors import ToolTimeoutError
 from agent_platform.core.schemas.document import ImageDocument
 from agent_platform.core.schemas.enums import ImageFormat
 from agent_platform.core.schemas.message import ToolCall
+from tests.helpers.agents import RecordingTool
 
 
 class _DummyTool(Tool):
@@ -543,6 +544,52 @@ class TestPerToolTimeout:
         registry.remove("slow")
         registry.register(_SlowTool(delay=0.01))
         assert "slow" not in registry._timeouts
+
+
+class TestRequiresApproval:
+    def test_a_tool_is_not_gated_by_default(self, registry):
+        registry.register(RecordingTool())
+        assert not registry.needs_approval(_pay(5))
+
+    def test_a_fixed_gate_gates_every_call(self, registry):
+        registry.register(RecordingTool(), requires_approval=True)
+        assert registry.needs_approval(_pay(5))
+
+    def test_a_rule_sees_each_call(self, registry):
+        registry.register(
+            RecordingTool(),
+            requires_approval=lambda call: call.arguments["amount"] > 100,
+        )
+        assert not registry.needs_approval(_pay(5))
+        assert registry.needs_approval(_pay(500))
+
+    def test_a_call_to_an_unknown_tool_is_not_gated(self, registry):
+        assert not registry.needs_approval(_pay(5))
+
+    @pytest.mark.parametrize(
+        "call",
+        [
+            ToolCall(id="c1", name="pay", arguments={"amount": "lots"}),
+            ToolCall(id="c1", name="pay", arguments={}, arguments_error="bad JSON"),
+        ],
+    )
+    def test_a_call_with_invalid_arguments_is_not_gated(self, registry, call):
+        rule_calls: list[ToolCall] = []
+        registry.register(
+            RecordingTool(), requires_approval=lambda c: rule_calls.append(c) or True
+        )
+        assert not registry.needs_approval(call)
+        assert rule_calls == []
+
+    def test_remove_clears_the_gate(self, registry):
+        registry.register(RecordingTool(), requires_approval=True)
+        registry.remove("pay")
+        registry.register(RecordingTool())
+        assert not registry.needs_approval(_pay(5))
+
+
+def _pay(amount: int) -> ToolCall:
+    return ToolCall(id="c1", name="pay", arguments={"amount": amount})
 
 
 class TestPerToolConcurrency:
