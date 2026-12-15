@@ -143,7 +143,7 @@ The identifier a Tool with a side effect uses to recognize that it was already a
 _Avoid_: Request id, dedup key
 
 **Partial History**:
-What a Conversation keeps after a failed turn: the completed Tool Calls and their results, without the unanswered request.
+What a Conversation keeps after a failed turn: the completed Tool Calls and their results, without the unanswered request. A turn paused on Pending Tool Calls is not a failed turn: it keeps its request until the caller decides.
 
 **Conversation Record**:
 What a Conversation saves after each turn, failed ones included: its history and its cumulative Usage, from which a restarted process resumes it.

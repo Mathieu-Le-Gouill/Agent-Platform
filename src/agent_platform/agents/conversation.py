@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from uuid import UUID, uuid4
 
 from agent_platform.agents.agent import Agent
 from agent_platform.agents.context import ContextStrategy, TurnCountStrategy
-from agent_platform.agents.errors import ConversationSaveError
+from agent_platform.agents.errors import ConversationSaveError, ToolApprovalRequired
 from agent_platform.agents.executor import AgentExecutor
+from agent_platform.agents.tools.approval import ApprovalDecision, pending_tool_calls
 from agent_platform.agents.tools.registry import ToolRegistry
 from agent_platform.core.cost import CostEstimator
 from agent_platform.core.interfaces.llm.base import BaseLLMProvider
@@ -29,6 +31,8 @@ from agent_platform.core.usage import (
 )
 
 _logger = logging.getLogger(__name__)
+
+_NEW_MESSAGE_DENIAL = "the user sent a new message instead"
 
 
 class ConversationAgent(Agent):
@@ -123,24 +127,53 @@ class ConversationAgent(Agent):
         When the turn succeeds but saving it fails, `ConversationSaveError`
         carries the reply in `answer`; the turn is already in the history, so
         the caller must not resend it.
+
+        When the turn pauses on `ToolApprovalRequired`, the history keeps the
+        unanswered request and is saved untrimmed; finish the turn with
+        `continue_turn`. A `chat()` while calls are pending denies each of them
+        ("the user sent a new message instead"), then answers `user_input`.
         """
         async with self._turn_lock:
             with track_usage(self._usage):
-                return await self._chat_turn(user_input)
+                self._deny_pending_calls()
+                self.add_user_message(user_input)
+                return await self._run_turn()
 
-    async def _chat_turn(self, user_input: str) -> str:
-        self.add_user_message(user_input)
+    async def continue_turn(self, decisions: Mapping[str, ApprovalDecision]) -> str:
+        """Finish a turn paused on `ToolApprovalRequired`, with one `Approve`
+        or `Deny` per Pending Tool Call (see `AgentExecutor.run_in_place`).
 
+        Waits for a running turn like `chat()` and follows its rules on
+        failure and on save. Decisions that do not cover exactly the Pending
+        Tool Calls, or a failure before any decided call ran, leave the turn
+        paused, so it can be continued again.
+        """
+        async with self._turn_lock:
+            with track_usage(self._usage):
+                return await self._run_turn(decisions)
+
+    def _deny_pending_calls(self) -> None:
+        registry = self._tool_registry
+        for call in pending_tool_calls(self._history):
+            self._history.append(registry.refuse(call, _NEW_MESSAGE_DENIAL))
+
+    async def _run_turn(
+        self, decisions: Mapping[str, ApprovalDecision] | None = None
+    ) -> str:
         working = list(self._history)
         try:
             result = await self._executor.run_in_place(
-                working, conversation_id=str(self._conversation_id)
+                working, conversation_id=str(self._conversation_id), decisions=decisions
             )
+        except ToolApprovalRequired:
+            self._history = working
+            await self._persist_after_failure()
+            raise
         except asyncio.CancelledError:
-            self._history = _without_dangling_tool_call(working)
+            self._history = self._kept_after_failure(working)
             raise
         except Exception:
-            self._history = _without_dangling_tool_call(working)
+            self._history = self._kept_after_failure(working)
             await self._persist_after_failure()
             raise
 
@@ -156,6 +189,14 @@ class ConversationAgent(Agent):
             ) from exc
 
         return result
+
+    def _kept_after_failure(self, working: list[Message]) -> list[Message]:
+        """The history a failed turn leaves: unchanged when the turn added
+        nothing (a paused turn stays paused), else without a trailing request
+        whose calls never ran."""
+        if len(working) == len(self._history):
+            return working
+        return _without_dangling_tool_call(working)
 
     async def _save_record(self) -> None:
         if self._checkpointer is None:
@@ -184,8 +225,11 @@ class ConversationAgent(Agent):
         The turn is already over (answered or failed), so its outcome and its
         save must not depend on the trim: the history is saved untrimmed, and
         the next turn hits the same limit before it calls the model.
+
+        A paused history is never trimmed: a strategy could cut the pending
+        request away from its results. It is trimmed once the turn completes.
         """
-        if self._context_strategy is None:
+        if self._context_strategy is None or pending_tool_calls(self._history):
             return
         try:
             self._history = await self._context_strategy.trim(self._history)

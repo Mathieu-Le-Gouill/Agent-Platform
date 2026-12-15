@@ -164,6 +164,14 @@ A resumed run is a new run with its own `invoke_agent` span (approved calls coun
 
 `resume_streaming(history, decisions=...)` is the streaming resume, with the same checks (raised before the first event) and the same rules, except that the decided calls run one after another in the model's order rather than concurrently. It completes `history` in place, like `run_in_place`, and yields each decided call's final `ToolStreamChunk` (a denial as an error chunk) before the loop streams on as `run_streaming` does.
 
+### Paused conversations
+
+When a `ConversationAgent.chat()` turn pauses, the history keeps the unanswered request and the ungated results, is saved to the checkpointer (a failed save is logged; `ToolApprovalRequired` stays the raised error) and `ToolApprovalRequired` propagates. A paused history is never trimmed, since a context strategy could cut the request away from its results; the turn is trimmed when it completes. Then:
+
+- `continue_turn(decisions)` finishes the turn through `run_in_place(history, decisions=...)`, under the same turn lock and usage scope as `chat()`, with the same save rules (`ConversationSaveError` with `answer` when the save after success fails). It may pause again. With nothing pending, or with decisions that do not match, it raises `InvalidApprovalDecisions`. A failure before any decided call ran (the decisions are refused, or a usage limit stops them) leaves the turn paused; a later failure keeps the results like any failed turn.
+- `ConversationAgent.resume(...)` reloads a paused record as is, so a new process can call `continue_turn`.
+- `chat()` while calls are pending denies each one first (`ToolRegistry.refuse`, reason "the user sent a new message instead", traced as a failed `execute_tool` span outside any `invoke_agent` span), then handles the new message in the same turn.
+
 ## Adding a New Tool
 
 1. Create `agents/tools/<name>/tool.py`
