@@ -5,8 +5,11 @@ from agent_platform.agents.errors import (
     AgentError,
     AgentMaxIterations,
     AgentThinkError,
+    InvalidApprovalDecisions,
+    ToolApprovalRequired,
 )
 from agent_platform.agents.executor import AgentExecutor
+from agent_platform.agents.tools.approval import Approve, Deny
 from agent_platform.agents.tools.base import Tool, ToolError
 from agent_platform.agents.tools.errors import (
     ToolNotFoundError,
@@ -42,6 +45,10 @@ __all__ = [
     "AgentThinkError",
     "AgentActError",
     "AgentMaxIterations",
+    "ToolApprovalRequired",
+    "InvalidApprovalDecisions",
+    "Approve",
+    "Deny",
     "Tool",
     "ToolError",
     "ToolNotFoundError",

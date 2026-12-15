@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from agent_platform.core.errors import PlatformError
-from agent_platform.core.schemas.message import AssistantMessage
+from agent_platform.core.schemas.message import AssistantMessage, Message, ToolCall
 
 __all__ = [
     "AgentError",
@@ -10,6 +10,8 @@ __all__ = [
     "AgentMaxIterations",
     "AgentRecoveryExhausted",
     "AgentGuardrailError",
+    "ToolApprovalRequired",
+    "InvalidApprovalDecisions",
     "ConversationSaveError",
 ]
 
@@ -50,6 +52,37 @@ class AgentRecoveryExhausted(AgentError):
 
 class AgentGuardrailError(AgentError):
     pass
+
+
+class ToolApprovalRequired(AgentError):
+    """Raised when the model asked for a tool call that needs approval.
+
+    The run stops before any gated call runs; calls of the same reply that
+    need no approval have already run. `messages` is the history at the
+    pause: it ends with the model's request and the results of those calls,
+    and it is the whole paused state, to resume with decisions on `pending`.
+    Like `UsageLimitExceeded`, it crosses every layer unchanged.
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        pending: list[ToolCall],
+        messages: list[Message],
+    ) -> None:
+        super().__init__(message, code="agent_tool_approval_required")
+        self.pending = pending
+        self.messages = messages
+
+
+class InvalidApprovalDecisions(AgentError):
+    """Raised when decisions don't match the history's Pending Tool Calls
+    exactly: an extra or missing id, decisions with nothing pending, or
+    pending calls without decisions. Nothing runs."""
+
+    def __init__(self, message: str = "") -> None:
+        super().__init__(message, code="agent_invalid_approval_decisions")
 
 
 class ConversationSaveError(AgentError):

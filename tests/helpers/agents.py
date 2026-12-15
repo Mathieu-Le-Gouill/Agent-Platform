@@ -1,6 +1,7 @@
 from pydantic import BaseModel
 
 from agent_platform.agents.errors import AgentGuardrailError
+from agent_platform.agents.tools import current_tool_call
 from agent_platform.agents.tools.base import Tool
 from agent_platform.core.schemas.message import AssistantMessage
 
@@ -27,6 +28,28 @@ class StrictWeatherTool(Tool):
 
     async def run(self, **kwargs):
         return {"temp": 22, "location": kwargs["location"]}
+
+
+class PaymentInput(BaseModel):
+    amount: int
+
+
+class RecordingTool(Tool):
+    """Records each run's arguments and idempotency key, to prove whether a
+    call ran and under which key."""
+
+    name = "pay"
+    description = "Pay an amount"
+    input_schema = PaymentInput
+
+    def __init__(self, name: str = "pay") -> None:
+        self.name = name
+        self.runs: list[tuple[dict, str | None]] = []
+
+    async def run(self, **kwargs):
+        context = current_tool_call()
+        self.runs.append((kwargs, context.idempotency_key if context else None))
+        return "done"
 
 
 class Answer(BaseModel):

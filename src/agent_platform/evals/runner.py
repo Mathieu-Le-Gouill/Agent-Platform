@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Annotated
 from uuid import UUID, uuid4
 
+from agent_platform.agents.errors import ToolApprovalRequired
 from agent_platform.core.observability import Fact, Observation, observe
 from agent_platform.core.usage import UsageLimitExceeded, UsageTally, active_tallies
 from agent_platform.evals.schemas import EvalCase, EvalReport, EvalResult
@@ -42,7 +43,9 @@ class EvalRunner:
         """Run and score every case.
 
         A case that fails, a usage limit of the case's own scopes included (a
-        run, a conversation, a budget the target opens), is a failed result.
+        run, a conversation, a budget the target opens), is a failed result,
+        and so is a case that pauses on `ToolApprovalRequired`, since no one
+        can approve inside an eval run.
         A limit of a scope bound around this call (a `usage_budget` the host
         wraps around it) aborts the whole run instead: the cases still running
         are cancelled and `UsageLimitExceeded` is raised.
@@ -93,6 +96,16 @@ class EvalRunner:
             except asyncio.CancelledError:
                 # never swallow cancellation as a case failure (e.g. run-level timeout/shutdown)
                 raise
+            except ToolApprovalRequired as exc:
+                # Deliberately stopped here: no one can approve inside an eval
+                # run, and one paused case must not abort the others.
+                names = ", ".join(call.name for call in exc.pending)
+                logger.warning("Eval case '%s' paused for approval", case.id)
+                return self._failed(
+                    case,
+                    f"paused for approval of tool call(s) {names}; "
+                    "an eval case cannot approve them",
+                )
             except Exception as exc:
                 # A scope around the eval run caps the whole run, not this case.
                 if isinstance(exc, UsageLimitExceeded) and any(
@@ -100,14 +113,18 @@ class EvalRunner:
                 ):
                     raise
                 logger.exception("Eval case '%s' failed", case.id)
-                return EvalResult(
-                    case_id=case.id,
-                    output=None,
-                    scores={},
-                    passed=False,
-                    error=str(exc),
-                    tags=case.tags,
-                )
+                return self._failed(case, str(exc))
+
+    @staticmethod
+    def _failed(case: EvalCase, error: str) -> EvalResult:
+        return EvalResult(
+            case_id=case.id,
+            output=None,
+            scores={},
+            passed=False,
+            error=error,
+            tags=case.tags,
+        )
 
 
 __all__ = ["EvalRunner"]

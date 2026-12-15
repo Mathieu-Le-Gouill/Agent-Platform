@@ -2,7 +2,8 @@ import asyncio
 
 import pytest
 
-from agent_platform.core.schemas.message import Prompt
+from agent_platform.agents import ToolApprovalRequired
+from agent_platform.core.schemas.message import Prompt, ToolCall
 from agent_platform.core.schemas.score import Score
 from agent_platform.core.schemas.usage import Usage
 from agent_platform.core.usage import (
@@ -112,6 +113,36 @@ class TestEvalRunnerCancellation:
 
         with pytest.raises(asyncio.CancelledError):
             await runner.arun(_dataset(EvalCase(id="a", input="x")))
+
+
+class TestEvalRunnerApproval:
+    async def test_a_paused_case_fails_with_the_calls_awaiting_approval(self, caplog):
+        async def target(case):
+            if case.id == "paused":
+                raise ToolApprovalRequired(
+                    "waiting",
+                    pending=[
+                        ToolCall(id="p1", name="pay", arguments={}),
+                        ToolCall(id="p2", name="refund", arguments={}),
+                    ],
+                    messages=[],
+                )
+            return EvalOutput(text="ok")
+
+        runner = EvalRunner(target, [_StubScorer(1.0)])
+        report = await runner.arun(
+            _dataset(EvalCase(id="ok", input="x"), EvalCase(id="paused", input="y"))
+        )
+
+        results = {r.case_id: r for r in report.results}
+        assert results["ok"].passed is True
+        assert results["paused"].passed is False
+        assert results["paused"].output is None
+        assert results["paused"].error == (
+            "paused for approval of tool call(s) pay, refund; "
+            "an eval case cannot approve them"
+        )
+        assert not any(record.exc_info for record in caplog.records)
 
 
 def _limit(scope: str) -> UsageLimitExceeded:
