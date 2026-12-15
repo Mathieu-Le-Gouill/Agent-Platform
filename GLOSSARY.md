@@ -110,6 +110,10 @@ _Avoid_: Function, action, plugin, skill
 One request by the model to run a Tool with given arguments, identified by a call id.
 _Avoid_: Function call, invocation
 
+**Pending Tool Call**:
+A Tool Call held for an approval decision before it runs; the Agent's run stops until the caller approves or denies it, and a denied call is answered to the model as a refusal.
+_Avoid_: Deferred call, interrupt, paused call
+
 **Web Search Result**:
 One dated hit from a web search: url, title, snippet, the publication time when the source states it, and when it was retrieved.
 _Avoid_: Hit, page, document (Document is a different term)
